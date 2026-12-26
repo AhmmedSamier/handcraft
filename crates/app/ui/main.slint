@@ -52,6 +52,7 @@ export component MainWindow inherits Window {
     in-out property <string> api-allowed-apps: "";
     in-out property <string> blocked-apps: "";
     in-out property <bool> pill-hidden: false;
+    in-out property <bool> use-gpu: true;
     in-out property <bool> sound-enabled: true;
     in-out property <bool> ui-sounds: true;
     in-out property <bool> hover-sounds: false;
@@ -294,6 +295,7 @@ export component MainWindow inherits Window {
             api-allowed-apps <=> root.api-allowed-apps;
             blocked-apps <=> root.blocked-apps;
             pill-hidden <=> root.pill-hidden;
+            use-gpu <=> root.use-gpu;
             sound-enabled <=> root.sound-enabled;
             ui-sounds <=> root.ui-sounds;
             hover-sounds <=> root.hover-sounds;

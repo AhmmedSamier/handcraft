@@ -17,7 +17,19 @@ try {
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     Copy-Item -Force "target\worker-compat\release\handcraft-worker.exe" "target\release\handcraft-worker-compat.exe"
 
-    Write-Host "Done: target\release\handcraft-worker-avx2.exe and target\release\handcraft-worker-compat.exe"
+    # The Vulkan GPU worker needs the Vulkan SDK (VULKAN_SDK); it is skipped when absent so
+    # CPU-only iterations still work, but package-windows.ps1 requires the artifact.
+    if ($env:VULKAN_SDK) {
+        Write-Host "Building handcraft-worker-vulkan.exe (Vulkan GPU backend)..."
+        $env:CMAKE_GENERATOR = "Visual Studio 17 2022"
+        cargo build --release -p handcraft-worker --features vulkan --target-dir target\worker-vulkan
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        Copy-Item -Force "target\worker-vulkan\release\handcraft-worker.exe" "target\release\handcraft-worker-vulkan.exe"
+    } else {
+        Write-Warning "VULKAN_SDK is not set; skipping handcraft-worker-vulkan.exe (package-windows.ps1 will fail without it)."
+    }
+
+    Write-Host "Done: target\release\handcraft-worker-avx2.exe, handcraft-worker-compat.exe, and handcraft-worker-vulkan.exe (when VULKAN_SDK is set)"
 }
 finally {
     Remove-Item Env:RUSTFLAGS -ErrorAction SilentlyContinue
