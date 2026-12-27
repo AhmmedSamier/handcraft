@@ -63,3 +63,44 @@ jobs:
               }
             }
           }
+
+  # The `vulkan` feature is not a default feature, so the check job above never compiles
+  # the Vulkan backend. This job builds the GPU worker the same way build-workers.ps1
+  # does, so CI actually covers it. Non-blocking for now: continue-on-error keeps a
+  # failure here from failing the run (and from blocking the release gate), while the
+  # result stays visible. Flip it to false once the build is proven stable on CI.
+  vulkan-worker:
+    name: Vulkan worker build (Windows, non-blocking)
+    runs-on: windows-latest
+    continue-on-error: true
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - name: Set short CARGO_TARGET_DIR on Windows
+        shell: pwsh
+        run: |
+          "CARGO_TARGET_DIR=D:\hc-target-vk" | Out-File -FilePath $env:GITHUB_ENV -Append
+      - uses: ilammy/msvc-dev-cmd@v1
+      - name: Install LLVM if libclang.dll is missing
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "C:\Program Files\LLVM\bin\libclang.dll")) {
+            choco install llvm -y
+          }
+          "LIBCLANG_PATH=C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_ENV -Append
+      - name: Install Vulkan SDK
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "C:\VulkanSDK")) {
+            choco install vulkan-sdk -y
+          }
+          $sdk = (Get-ChildItem "C:\VulkanSDK" -Directory | Sort-Object Name -Descending | Select-Object -First 1).FullName
+          if (-not $sdk) { throw "Vulkan SDK install failed: C:\VulkanSDK not found" }
+          "VULKAN_SDK=$sdk" | Out-File -FilePath $env:GITHUB_ENV -Append
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build the Vulkan worker (same command as build-workers.ps1)
+        shell: pwsh
+        run: |
+          $env:CMAKE_GENERATOR = "Visual Studio 17 2022"
+          cargo build --release -p handcraft-worker --features vulkan
