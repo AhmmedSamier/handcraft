@@ -102,12 +102,18 @@ jobs:
       - name: Build the Vulkan worker (same command as build-workers.ps1)
         shell: pwsh
         run: |
-          # Mirror build-workers.ps1: pin VS 2022 only when a VS 2022 instance exists,
-          # otherwise let CMake use its default (runners ship VS 2026).
-          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-          $vs2022 = @()
-          if (Test-Path $vswhere) {
-            $vs2022 = @(& $vswhere -products * -version "[17.0,18.0)" -property installationPath 2>$null)
+          # Mirror build-workers.ps1: prefer Ninja (ninja + cl on PATH) because MSBuild's
+          # parallel custom builds break vulkan-shaders-gen ordering on the VS generator.
+          $ninja = Get-Command ninja -ErrorAction SilentlyContinue
+          $cl = Get-Command cl -ErrorAction SilentlyContinue
+          if ($ninja -and $cl) {
+            $env:CMAKE_GENERATOR = "Ninja"
+          } else {
+            $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+            $vs2022 = @()
+            if (Test-Path $vswhere) {
+              $vs2022 = @(& $vswhere -products * -version "[17.0,18.0)" -property installationPath 2>$null)
+            }
+            if ($vs2022.Count -gt 0) { $env:CMAKE_GENERATOR = "Visual Studio 17 2022" }
           }
-          if ($vs2022.Count -gt 0) { $env:CMAKE_GENERATOR = "Visual Studio 17 2022" }
           cargo build --release -p handcraft-worker --features vulkan

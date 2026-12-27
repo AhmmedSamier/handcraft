@@ -21,17 +21,25 @@ try {
     # CPU-only iterations still work, but package-windows.ps1 requires the artifact.
     if ($env:VULKAN_SDK) {
         Write-Host "Building handcraft-worker-vulkan.exe (Vulkan GPU backend)..."
-        # Pin the VS 2022 generator only when a VS 2022 instance exists; otherwise leave
-        # CMAKE_GENERATOR unset so CMake uses its default. CI runners ship VS 2026, where
-        # the "Visual Studio 17 2022" generator finds no instance and the build fails.
-        $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-        $vs2022 = @()
-        if (Test-Path $vswhere) {
-            $vs2022 = @(& $vswhere -products * -version "[17.0,18.0)" -property installationPath 2>$null)
-        }
-        if ($vs2022.Count -gt 0) {
-            Write-Host "VS 2022 detected; pinning CMAKE_GENERATOR to it."
-            $env:CMAKE_GENERATOR = "Visual Studio 17 2022"
+        # Prefer Ninja when both ninja and a compiler are on PATH: the VS generator's MSBuild
+        # parallel custom builds run vulkan-shaders-gen's ExternalProject steps out of order
+        # ("VCEnd" / "Not a file: ...-prefix" errors) on current MSBuild versions, while Ninja
+        # keeps the ordering. Otherwise pin VS 2022 when installed; else CMake's default.
+        $ninja = Get-Command ninja -ErrorAction SilentlyContinue
+        $cl = Get-Command cl -ErrorAction SilentlyContinue
+        if ($ninja -and $cl) {
+            Write-Host "Ninja + MSVC detected; using the Ninja generator."
+            $env:CMAKE_GENERATOR = "Ninja"
+        } else {
+            $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+            $vs2022 = @()
+            if (Test-Path $vswhere) {
+                $vs2022 = @(& $vswhere -products * -version "[17.0,18.0)" -property installationPath 2>$null)
+            }
+            if ($vs2022.Count -gt 0) {
+                Write-Host "VS 2022 detected; pinning CMAKE_GENERATOR to it."
+                $env:CMAKE_GENERATOR = "Visual Studio 17 2022"
+            }
         }
         cargo build --release -p handcraft-worker --features vulkan --target-dir target\worker-vulkan
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
