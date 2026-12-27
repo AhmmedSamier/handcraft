@@ -130,6 +130,10 @@ fn generate_logs_tokens_per_second() {
     let buffer = Arc::new(Mutex::new(Vec::new()));
     let buffer_for_writer = Arc::clone(&buffer);
     let subscriber = tracing_subscriber::fmt()
+        // The assertions below match plain substrings, so keep ANSI colorization off
+        // regardless of the environment (CI runners have no NO_COLOR, and colored field
+        // names would break the substring checks).
+        .with_ansi(false)
         .with_writer(move || SharedLogBuffer(Arc::clone(&buffer_for_writer)))
         .finish();
     tracing::subscriber::with_default(subscriber, || {
