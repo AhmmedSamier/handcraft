@@ -41,9 +41,17 @@ try {
                 $env:CMAKE_GENERATOR = "Visual Studio 17 2022"
             }
         }
-        cargo build --release -p handcraft-worker --features vulkan --target-dir target\worker-vulkan
+        # On CI the repo lives at D:\a\<org>\<repo>; under Ninja the shaders-gen
+        # ExternalProject object paths then exceed the 250-char limit ("cannot be
+        # safely placed under this directory" -> cl broken). Build into a short
+        # dir instead - the same trick the CI jobs use with D:\hc-target*.
+        $vkTargetDir = "target\worker-vulkan"
+        if ($env:GITHUB_ACTIONS) {
+            $vkTargetDir = "D:\hc-target-vk"
+        }
+        cargo build --release -p handcraft-worker --features vulkan --target-dir $vkTargetDir
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-        Copy-Item -Force "target\worker-vulkan\release\handcraft-worker.exe" "target\release\handcraft-worker-vulkan.exe"
+        Copy-Item -Force "$vkTargetDir\release\handcraft-worker.exe" "target\release\handcraft-worker-vulkan.exe"
     } else {
         Write-Warning "VULKAN_SDK is not set; skipping handcraft-worker-vulkan.exe (package-windows.ps1 will fail without it)."
     }
