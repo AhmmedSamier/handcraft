@@ -45,11 +45,7 @@ pub async fn handle_load_models_page(state: Arc<AppState>, main_weak: Weak<MainW
 
     let hw_summary = match (&hw, mem_bw_gbps) {
         (Some(info), bw) => {
-            let gpu = info
-                .gpu_name
-                .as_deref()
-                .map(|g| format!("GPU: {g} (not used by Handcraft yet)"))
-                .unwrap_or_else(|| "GPU: none detected".to_string());
+            let gpu = gpu_summary_text(info, state.worker.gpu_backend(), state.prefs_now().use_gpu);
             format!(
                 "{} GB RAM · {} cores · AVX2={} · {:.1} words/s · {} · {:.1} GB free",
                 info.total_ram_mb / 1024,
@@ -165,6 +161,44 @@ pub async fn handle_run_speed_test(state: Arc<AppState>, main_weak: Weak<MainWin
     });
 
     handle_load_models_page(state, main_weak).await;
+}
+
+/// Builds the GPU segment of the hardware summary line.
+///
+/// `gpu_backend` is the backend of the currently selected GPU worker build (`"vulkan"`,
+/// `"cuda"`, or `None` for CPU workers); `use_gpu` is the saved "Use GPU acceleration"
+/// preference.
+fn gpu_summary_text(info: &HardwareInfo, gpu_backend: Option<&str>, use_gpu: bool) -> String {
+    match info.gpu_names.split_first() {
+        None => "GPU: none detected".to_string(),
+        Some((primary, rest)) => {
+            let others = if rest.is_empty() {
+                String::new()
+            } else {
+                format!(" (+ {} not used)", rest.join(", "))
+            };
+            let discrete = info
+                .gpu_names
+                .iter()
+                .any(|name| !name.to_ascii_lowercase().contains("intel"));
+            match gpu_backend {
+                Some("vulkan") => {
+                    format!("GPU: {primary} · Vulkan acceleration active{others}")
+                }
+                Some(backend) => {
+                    let label = if backend == "cuda" { "CUDA" } else { backend };
+                    format!("GPU: {primary} · {label} acceleration active{others}")
+                }
+                None if !use_gpu && discrete => {
+                    format!("GPU: {primary} (CPU inference; GPU disabled in settings{others})")
+                }
+                None if discrete => {
+                    format!("GPU: {primary} (CPU inference; no GPU worker{others})")
+                }
+                None => format!("GPU: {primary} (not used by Handcraft yet{others})"),
+            }
+        }
+    }
 }
 
 /// Starts or resumes downloading `model_id` from the catalog. Returns `true` on success.
