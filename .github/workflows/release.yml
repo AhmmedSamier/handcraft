@@ -112,7 +112,7 @@ jobs:
     needs: [windows]
     # Publish whenever the Windows job succeeded, unless this run is a dry run.
     if: ${{ !cancelled() && needs.windows.result == 'success' && !(github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
-    runs-on: windows-latest
+    runs-on: ubuntu-22.04
     permissions:
       contents: write
     steps:
