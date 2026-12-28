@@ -45,6 +45,11 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+        with:
+          # rust-cache does not read CARGO_TARGET_DIR for its paths (only for the key),
+          # so point it at the short Windows target dir explicitly; on other OSes the
+          # workspace target (the default) is already cached.
+          cache-directories: ${{ runner.os == 'Windows' && 'D:\hc-target' || '' }}
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
@@ -99,6 +104,10 @@ jobs:
           "VULKAN_SDK=$sdk" | Out-File -FilePath $env:GITHUB_ENV -Append
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          # The build uses CARGO_TARGET_DIR=D:\hc-target-vk; rust-cache ignores that
+          # env var for paths, so name it here or the native build never gets cached.
+          cache-directories: D:\hc-target-vk
       - name: Build the Vulkan worker (same command as build-workers.ps1)
         shell: pwsh
         run: |
