@@ -169,6 +169,21 @@ fn bridge_error_kind(err: &BridgeError) -> &'static str {
     }
 }
 
+/// Strips leading/trailing non-alphabetic characters (e.g. `,`, `.`, quotes)
+/// from a whitespace-delimited token, leaving its alphabetic core.
+fn strip_non_alphabetic_edges(token: &str) -> &str {
+    token
+        .trim_start_matches(|c: char| !c.is_alphabetic())
+        .trim_end_matches(|c: char| !c.is_alphabetic())
+}
+
+/// Whether `word` (possibly carrying trailing punctuation) is a spelling
+/// problem: its alphabetic core is not a known word.
+fn is_spelling_word(word: &str, lookup: &dyn crate::fastpath::WordLookup) -> bool {
+    let core = strip_non_alphabetic_edges(word);
+    !core.is_empty() && !lookup.is_known(&core.to_ascii_lowercase())
+}
+
 fn api_failure_from_message(msg: &str) -> Option<ApiFailure> {
     [
         ApiFailure::Offline,
@@ -856,11 +871,7 @@ impl AutoFixController {
                     .zip(orig_ranges.iter())
                     .map(|(r, &(s, e))| {
                         let is_spell = slice_utf16(&span.text, s, e)
-                            .and_then(|w| {
-                                lookup
-                                    .as_ref()
-                                    .map(|l| !l.is_known(&w.to_ascii_lowercase()))
-                            })
+                            .and_then(|w| lookup.as_ref().map(|l| is_spelling_word(&w, l.as_ref())))
                             .unwrap_or(false);
                         (r, is_spell)
                     })
@@ -1582,6 +1593,23 @@ mod tests {
         r.controller.on_pause().await;
         r.controller.on_pause().await;
         assert_eq!(r.assist.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn preview_spelling_check_strips_punctuation_from_token() {
+        struct Words;
+        impl crate::fastpath::WordLookup for Words {
+            fn is_known(&self, w: &str) -> bool {
+                matches!(w, "hello" | "world")
+            }
+        }
+        let lookup = Words;
+        assert!(!is_spelling_word("hello,", &lookup));
+        assert!(!is_spelling_word("\"hello\"", &lookup));
+        assert!(is_spelling_word("teh,", &lookup));
+        assert!(is_spelling_word("teh.", &lookup));
+        assert!(!is_spelling_word("123", &lookup));
+        assert_eq!(strip_non_alphabetic_edges("«hello»"), "hello");
     }
 
     #[test]
