@@ -258,6 +258,99 @@ async fn cancel_sends_cancel_and_receives_cancelled() {
 }
 
 #[tokio::test]
+async fn stale_events_for_other_ids_are_ignored() {
+    let dir = temp_dir("stale");
+    let script = json!([
+        hello_step(),
+        { "op": "expect", "cmd": "load" },
+        loaded_step(),
+        { "op": "expect", "cmd": "prefix" },
+        prefix_ready_step("fix"),
+        { "op": "expect", "cmd": "generate" },
+        // Stale events for a previous request (999) must not break or
+        // misattribute this request (1), including its Cancelled/Error.
+        { "op": "emit", "event": WorkerEvent::Token { id: 999, index: 0, piece: "Stale".into() } },
+        { "op": "emit", "event": WorkerEvent::Cancelled { id: 999 } },
+        { "op": "emit", "event": WorkerEvent::Done {
+            id: 999,
+            index: 0,
+            text: "stale".into(),
+            tokens: 1,
+            ms: 1,
+            truncated: false,
+        }},
+        { "op": "emit", "event": WorkerEvent::Error {
+            id: Some(999),
+            code: "stale".into(),
+            message: "stale error".into(),
+        }},
+        { "op": "emit", "event": WorkerEvent::Token { id: 1, index: 0, piece: "Real".into() } },
+        { "op": "emit", "event": WorkerEvent::Done {
+            id: 1,
+            index: 0,
+            text: "Real".into(),
+            tokens: 1,
+            ms: 25,
+            truncated: false,
+        }},
+    ]);
+
+    let engine = fake_worker_engine(script, None);
+    let model = test_model("test-model");
+    let params = RuntimeParams {
+        prefix_dir: dir.clone(),
+        ..RuntimeParams::default()
+    };
+    engine
+        .ensure_loaded(&model, params)
+        .await
+        .expect("ensure_loaded");
+
+    let (tx, mut rx) = mpsc::channel(16);
+    let req = GenerateRequest {
+        id: 1,
+        action: PromptAction::Fix,
+        segments: vec![TextSegment {
+            special: false,
+            s: "real".into(),
+        }],
+        start_index: 0,
+        count: 1,
+        max_tokens: 32,
+        stop: vec!["<|im_end|>".into()],
+        sampling: SamplingConfig::default(),
+    };
+    engine.generate(req, tx).await.expect("generate");
+
+    let mut received = Vec::new();
+    while let Some(ev) = rx.recv().await {
+        received.push(ev);
+    }
+    assert_eq!(
+        received,
+        vec![
+            InferenceEvent::Token {
+                request_id: 1,
+                index: 0,
+                piece: "Real".into()
+            },
+            InferenceEvent::Done {
+                request_id: 1,
+                index: 0,
+                text: "Real".into(),
+                tokens: 1,
+                ms: 25,
+                truncated: false,
+            },
+        ]
+    );
+    assert!(matches!(engine.status(), EngineStatus::Ready { .. }));
+
+    engine.unload().await.expect("unload");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
 async fn worker_crash_reports_error() {
     let dir = temp_dir("crash");
     let script = json!([
