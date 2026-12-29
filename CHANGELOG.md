@@ -6,12 +6,29 @@ All notable changes to Handcraft are documented in this file.
 
 ### Added
 - **Model download progress & control:** the Models tab and the setup wizard show live download progress with Pause, Resume, Retry, and Cancel. Paused downloads resume from the partial file; a failed download restarts from a clean slate instead of resuming corrupt bytes.
-- **GPU acceleration (Vulkan):** When a discrete GPU is detected and the Vulkan worker build (`handcraft-worker-vulkan.exe`) ships with the install, local models run on the GPU — NVIDIA, AMD, and Intel GPUs are all supported through the Vulkan backend. If the GPU worker repeatedly fails to load (for example, a missing or broken GPU driver), Handcraft falls back to the CPU worker automatically, and the Models page reports the active acceleration state.
+- **GPU acceleration (Vulkan):** When a discrete GPU is detected and the Vulkan worker build (`handcraft-worker-vulkan.exe`) ships with the install, local models run on the GPU — NVIDIA and AMD discrete GPUs use the Vulkan worker. Intel integrated graphics are CPU-only by design: detection intentionally treats any adapter whose name contains "intel" as non-discrete, so Intel integrated graphics stay on the CPU worker. If the GPU worker repeatedly fails to load (for example, a missing or broken GPU driver), Handcraft falls back to the CPU worker automatically, and the Models page reports the active acceleration state.
 - **Per-request throughput logging:** Every local generation request logs its tokens-per-second to the daily log file (model, action, suggestion count, token and millisecond totals, and whether the GPU worker was active), so GPU acceleration can be compared against CPU runs.
 - **GPU/CPU choice for the local model:** Settings → **Local model** has a "Use GPU acceleration" toggle. Turning it off switches the local worker to the CPU build (any loaded model unloads and reloads on the CPU next time); turning it back on restores GPU inference without a restart. The Models page shows whether GPU acceleration is active, disabled in settings, or unavailable.
 
 ### Changed
-- **Faster long-input processing:** the local worker now batches prompts in 2048-token chunks (up from 512) — long selections prefill ~5× faster on GPU, with no change on CPU.
+- **Faster long-input processing:** the local worker now batches prompts using `n_batch` (default 2048, up from 512) — long selections prefill ~5× faster on GPU, with no change on CPU.
+
+### Fixed
+- Quick-fixing text containing emoji or non-ASCII prefixes no longer crashes or aborts (UTF-8 offset bug).
+- Worker cancellation during prefix registration and late cancels from previous requests no longer desynchronize inference.
+- Worker IPC now has bounded timeouts (30 s, 120 s for model load), so a stuck worker cannot hang all inference.
+- Failed settings saves no longer report success.
+- Hotkey saves are transactional and serialized, and shutdown drains in-flight hotkey work.
+- API connect/disconnect now report persistence failures and roll back instead of claiming success.
+- Popup placement is fixed for high-DPI and multi-monitor setups.
+- The green underline flash fully clears after a fix.
+- The app stays reachable when tray creation fails.
+- Launching a second copy can activate a hidden running instance.
+- First-run autostart failures are retried.
+- Model download cancel/pause are honored during verification, duplicate downloads are rejected, and catalog `file_name` values are validated.
+- The memory-bandwidth cache is preserved across Models page refreshes.
+- Prefill chunks are now driven by `n_batch` (2048 default) instead of a fixed size.
+- Throughput logs now cover every generation outcome, not only successful ones.
 
 ## [3.0.1] - 2026-12-22
 

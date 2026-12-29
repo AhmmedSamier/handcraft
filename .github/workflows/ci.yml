@@ -6,6 +6,9 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
   check:
     strategy:
@@ -16,13 +19,13 @@ jobs:
             target: x86_64-pc-windows-msvc
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Set short CARGO_TARGET_DIR on Windows
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           "CARGO_TARGET_DIR=D:\hc-target" | Out-File -FilePath $env:GITHUB_ENV -Append
-      - uses: ilammy/msvc-dev-cmd@v1
+      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1
         if: runner.os == 'Windows'
       - name: Install LLVM if libclang.dll is missing
         if: runner.os == 'Windows'
@@ -32,10 +35,10 @@ jobs:
             choco install llvm -y
           }
           "LIBCLANG_PATH=C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_ENV -Append
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           # rust-cache does not read CARGO_TARGET_DIR for its paths (only for the key),
           # so point it at the short Windows target dir explicitly; on other OSes the
@@ -71,12 +74,12 @@ jobs:
     continue-on-error: true
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Set short CARGO_TARGET_DIR on Windows
         shell: pwsh
         run: |
           "CARGO_TARGET_DIR=D:\hc-target-vk" | Out-File -FilePath $env:GITHUB_ENV -Append
-      - uses: ilammy/msvc-dev-cmd@v1
+      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1
       - name: Install LLVM if libclang.dll is missing
         shell: pwsh
         run: |
@@ -93,8 +96,8 @@ jobs:
           $sdk = (Get-ChildItem "C:\VulkanSDK" -Directory | Sort-Object Name -Descending | Select-Object -First 1).FullName
           if (-not $sdk) { throw "Vulkan SDK install failed: C:\VulkanSDK not found" }
           "VULKAN_SDK=$sdk" | Out-File -FilePath $env:GITHUB_ENV -Append
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           # The build uses CARGO_TARGET_DIR=D:\hc-target-vk; rust-cache ignores that
           # env var for paths, so name it here or the native build never gets cached.
