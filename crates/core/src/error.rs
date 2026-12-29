@@ -236,6 +236,11 @@ fn model_message(err: &ModelError) -> UserMessage {
             "Download cancelled. You can resume it later.",
             true,
         ),
+        ModelError::AlreadyDownloading(id) => UserMessage::new(
+            "Download already in progress",
+            format!("Download already in progress: {id}. Wait for it to finish before retrying."),
+            true,
+        ),
         ModelError::DownloadPaused(reason) => UserMessage::new(
             "Download paused",
             format!("Download paused ({reason}). Click Resume to continue."),

@@ -111,6 +111,14 @@ enum StubBehavior {
         started: Arc<Notify>,
     },
     ResumeRemaining(Vec<u8>),
+    /// Writes the full payload, signals `started`, then blocks until `release`
+    /// so a test can cancel/discard after the bytes are written but before
+    /// the manager observes `Ok(())` and enters verification.
+    WriteBytesAndWaitRelease {
+        bytes: Vec<u8>,
+        started: Arc<Notify>,
+        release: Arc<Notify>,
+    },
 }
 
 struct StubDownloader {
@@ -175,6 +183,16 @@ impl Downloader for StubDownloader {
                     };
                     current.extend_from_slice(&full_bytes[existing_len..]);
                     tokio::fs::write(part_path, &current).await?;
+                    Ok(())
+                }
+                StubBehavior::WriteBytesAndWaitRelease {
+                    bytes,
+                    started,
+                    release,
+                } => {
+                    tokio::fs::write(part_path, &bytes).await?;
+                    started.notify_one();
+                    release.notified().await;
                     Ok(())
                 }
             }
@@ -539,6 +557,224 @@ async fn resume_pending_downloads_completes_interrupted_job() {
     assert_eq!(
         std::fs::read(&resumed[0].file_path).expect("read final gguf"),
         full_payload
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn cancel_after_fetch_ok_pauses_before_verifying() {
+    let dir = temp_dir("cancel-before-verifying");
+    let payload = b"GGUF-complete-payload-ready-to-verify".to_vec();
+    let model = sample_catalog_model("verify-cancel-0.6b", &payload);
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let db = Arc::new(Db::open_in_memory().expect("open in-memory db"));
+    let downloader = Arc::new(StubDownloader::with_behaviors(vec![
+        StubBehavior::WriteBytesAndWaitRelease {
+            bytes: payload.clone(),
+            started: Arc::clone(&started),
+            release: Arc::clone(&release),
+        },
+    ]));
+    let manager = Arc::new(
+        DefaultModelManager::new(db)
+            .with_models_dir(&dir)
+            .with_downloader(downloader),
+    );
+    let manager_for_task = Arc::clone(&manager);
+    let model_for_task = model.clone();
+    let handle = tokio::spawn(async move { manager_for_task.download(&model_for_task).await });
+
+    started.notified().await;
+    manager
+        .cancel_download(&model.id)
+        .expect("cancel_download succeeds");
+    release.notify_one();
+
+    let err = handle
+        .await
+        .expect("join download task")
+        .expect_err("cancelled before verifying must fail");
+    assert!(matches!(err, ModelError::Cancelled));
+
+    // The complete .part is kept for resume; nothing is finalized or installed.
+    let part_path = dir.join(format!("{}.part", model.file_name));
+    assert!(part_path.exists(), ".part must be kept on cancel");
+    assert!(!dir.join(&model.file_name).exists());
+    assert!(manager.installed().expect("installed empty").is_empty());
+    let job = manager
+        .jobs()
+        .get(&model.id)
+        .expect("get job")
+        .expect("job exists");
+    assert_eq!(job.status, DownloadStatus::Paused);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn discard_after_fetch_ok_deletes_part_and_job() {
+    let dir = temp_dir("discard-before-verifying");
+    let payload = b"GGUF-complete-payload-ready-to-verify".to_vec();
+    let model = sample_catalog_model("verify-discard-0.6b", &payload);
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let db = Arc::new(Db::open_in_memory().expect("open in-memory db"));
+    let downloader = Arc::new(StubDownloader::with_behaviors(vec![
+        StubBehavior::WriteBytesAndWaitRelease {
+            bytes: payload.clone(),
+            started: Arc::clone(&started),
+            release: Arc::clone(&release),
+        },
+    ]));
+    let manager = Arc::new(
+        DefaultModelManager::new(db)
+            .with_models_dir(&dir)
+            .with_downloader(downloader),
+    );
+    let manager_for_task = Arc::clone(&manager);
+    let model_for_task = model.clone();
+    let handle = tokio::spawn(async move { manager_for_task.download(&model_for_task).await });
+
+    started.notified().await;
+    manager
+        .discard_download(&model.id)
+        .expect("discard_download succeeds");
+    release.notify_one();
+
+    let err = handle
+        .await
+        .expect("join download task")
+        .expect_err("discarded before verifying must fail");
+    assert!(matches!(err, ModelError::Cancelled));
+
+    assert!(!dir.join(format!("{}.part", model.file_name)).exists());
+    assert!(!dir.join(&model.file_name).exists());
+    assert!(manager.installed().expect("installed empty").is_empty());
+    assert!(manager.jobs().get(&model.id).expect("get job").is_none());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn duplicate_download_is_rejected_while_first_is_active() {
+    let dir = temp_dir("duplicate-download");
+    let full_payload = b"GGUF-duplicate-download-payload".to_vec();
+    let model = sample_catalog_model("duplicate-0.6b", &full_payload);
+    let started = Arc::new(Notify::new());
+    let db = Arc::new(Db::open_in_memory().expect("open in-memory db"));
+    let downloader = Arc::new(StubDownloader::with_behaviors(vec![
+        StubBehavior::WritePartialAndWaitCancel {
+            partial: full_payload[..10].to_vec(),
+            started: Arc::clone(&started),
+        },
+        StubBehavior::ResumeRemaining(full_payload.clone()),
+    ]));
+    let downloader_for_count = Arc::clone(&downloader);
+    let manager = Arc::new(
+        DefaultModelManager::new(db)
+            .with_models_dir(&dir)
+            .with_downloader(downloader),
+    );
+    let manager_for_task = Arc::clone(&manager);
+    let model_for_task = model.clone();
+    let handle = tokio::spawn(async move { manager_for_task.download(&model_for_task).await });
+
+    started.notified().await;
+    let err = manager
+        .download(&model)
+        .await
+        .expect_err("duplicate download must be rejected");
+    assert!(
+        matches!(err, ModelError::AlreadyDownloading(_)),
+        "expected AlreadyDownloading, got {err:?}"
+    );
+    assert_eq!(downloader_for_count.call_count(), 1);
+
+    manager
+        .cancel_download(&model.id)
+        .expect("cancel first download");
+    assert!(matches!(
+        handle.await.expect("join first download"),
+        Err(ModelError::Cancelled)
+    ));
+
+    // The first guard must have released the claim, so a retry can proceed.
+    let installed = manager
+        .download(&model)
+        .await
+        .expect("retry after first finishes");
+    assert_eq!(installed.model_id, model.id);
+    assert_eq!(downloader_for_count.call_count(), 2);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn discard_download_removes_uninstalled_final_file() {
+    let dir = temp_dir("discard-final");
+    let payload = b"GGUF-stale-final-payload".to_vec();
+    let model = sample_catalog_model("discard-final-0.6b", &payload);
+    let part_path = dir.join(format!("{}.part", model.file_name));
+    let final_path = dir.join(&model.file_name);
+    std::fs::write(&part_path, b"partial").expect("seed part");
+    std::fs::write(&final_path, &payload).expect("seed stale final");
+
+    let db = Arc::new(Db::open_in_memory().expect("open in-memory db"));
+    let manager = DefaultModelManager::new(db)
+        .with_models_dir(&dir)
+        .with_downloader(Arc::new(StubDownloader::with_behaviors(Vec::new())));
+    manager
+        .jobs()
+        .upsert(&DownloadJob {
+            model_id: model.id.clone(),
+            url: model.url.clone(),
+            part_path: part_path.clone(),
+            total_bytes: model.size_bytes,
+            downloaded_bytes: 7,
+            status: DownloadStatus::Paused,
+            error_message: None,
+            updated_at: 100,
+        })
+        .expect("seed job");
+
+    manager
+        .discard_download(&model.id)
+        .expect("discard_download succeeds");
+
+    assert!(!part_path.exists());
+    assert!(!final_path.exists());
+    assert!(manager.jobs().get(&model.id).expect("get job").is_none());
+    assert!(manager.installed().expect("installed empty").is_empty());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn discard_download_preserves_installed_final_file() {
+    let dir = temp_dir("discard-installed");
+    let payload = b"GGUF-installed-payload".to_vec();
+    let model = sample_catalog_model("discard-installed-0.6b", &payload);
+    let db = Arc::new(Db::open_in_memory().expect("open in-memory db"));
+    let manager = DefaultModelManager::new(db)
+        .with_models_dir(&dir)
+        .with_downloader(Arc::new(StubDownloader::with_behaviors(vec![
+            StubBehavior::WriteBytes(payload),
+        ])));
+    let installed = manager
+        .download(&model)
+        .await
+        .expect("download installs model");
+
+    manager
+        .discard_download(&model.id)
+        .expect("discard_download succeeds");
+
+    assert!(installed.file_path.exists(), "installed file must be kept");
+    assert_eq!(
+        manager.installed().expect("installed list"),
+        vec![installed]
     );
 
     let _ = std::fs::remove_dir_all(&dir);

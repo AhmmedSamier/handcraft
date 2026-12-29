@@ -1,7 +1,7 @@
 //! Catalog JSON loading and validation.
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Component, Path};
 
 use serde::Deserialize;
 use tracing::warn;
@@ -157,7 +157,70 @@ fn validate_entry(
     if !formats.contains_key(&entry.prompt_format) {
         return Some("unknown prompt_format");
     }
+    if !is_safe_file_name(&entry.file_name) {
+        return Some("unsafe file_name");
+    }
     None
+}
+
+/// A catalog `file_name` must be a single safe `.gguf` filename component
+/// that can be joined under `models_dir` without escaping it: non-empty,
+/// no separators, not absolute, not `.`/`..`, no drive/ADS colon, no
+/// trailing dot or space (Windows strips those), and no reserved DOS
+/// device stem (`CON`, `PRN`, `AUX`, `NUL`, `COM1`-`9`, `LPT1`-`9`).
+fn is_safe_file_name(name: &str) -> bool {
+    if name.is_empty() || name != name.trim() || name.ends_with('.') {
+        return false;
+    }
+    if name.contains(['/', '\\', ':', '\0']) || name.chars().any(char::is_control) {
+        return false;
+    }
+    let Some(stem) = name.strip_suffix(".gguf") else {
+        return false;
+    };
+    if stem.is_empty() {
+        return false;
+    }
+    let path = Path::new(name);
+    if path.is_absolute() {
+        return false;
+    }
+    let mut components = path.components();
+    if !matches!(components.next(), Some(Component::Normal(_))) || components.next().is_some() {
+        return false;
+    }
+    // Windows reserves the device name before the first dot, regardless of
+    // any further suffixes (e.g. `CON.anything.gguf`).
+    let device_stem = stem
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_uppercase();
+    !matches!(
+        device_stem.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
 }
 
 fn is_sha256_lower_hex(s: &str) -> bool {

@@ -211,12 +211,13 @@ pub fn sha256_file_hex(path: &Path) -> Result<String, ModelError> {
     Ok(bytes_to_lower_hex(&digest))
 }
 
-/// Verifies `part_path` size and SHA-256, syncs to disk, and renames to `final_path`.
+/// Verifies `part_path` size and SHA-256 without moving it.
 ///
-/// Deletes `part_path` on size or checksum mismatch.
-pub async fn verify_sha256_and_finalize(
+/// Deletes `part_path` on size or checksum mismatch. Split out from
+/// [`verify_sha256_and_finalize`] so callers can re-check cancellation
+/// after hashing (the slow step) but before the final rename.
+pub(crate) async fn verify_sha256(
     part_path: &Path,
-    final_path: &Path,
     expected_bytes: u64,
     expected_sha256: &str,
 ) -> Result<(), ModelError> {
@@ -243,6 +244,18 @@ pub async fn verify_sha256_and_finalize(
         return Err(ModelError::Corrupted);
     }
 
+    Ok(())
+}
+
+/// Syncs `part_path` to disk and renames it to `final_path`.
+///
+/// On Windows `fs::rename` replaces an existing destination (verified
+/// empirically against `std::fs::rename`), so a stale final file is
+/// overwritten rather than failing the finalize.
+pub(crate) async fn finalize_verified(
+    part_path: &Path,
+    final_path: &Path,
+) -> Result<(), ModelError> {
     let part_for_sync = part_path.to_path_buf();
     tokio::task::spawn_blocking(move || -> std::io::Result<()> {
         let file = std::fs::OpenOptions::new()
@@ -255,6 +268,19 @@ pub async fn verify_sha256_and_finalize(
 
     tokio::fs::rename(part_path, final_path).await?;
     Ok(())
+}
+
+/// Verifies `part_path` size and SHA-256, syncs to disk, and renames to `final_path`.
+///
+/// Deletes `part_path` on size or checksum mismatch.
+pub async fn verify_sha256_and_finalize(
+    part_path: &Path,
+    final_path: &Path,
+    expected_bytes: u64,
+    expected_sha256: &str,
+) -> Result<(), ModelError> {
+    verify_sha256(part_path, expected_bytes, expected_sha256).await?;
+    finalize_verified(part_path, final_path).await
 }
 
 fn bytes_to_lower_hex(bytes: &[u8]) -> String {
@@ -319,6 +345,51 @@ mod tests {
         assert!(args.windows(2).any(|w| w == ["--speed-limit", "1024"]));
         assert!(args.windows(2).any(|w| w == ["--speed-time", "60"]));
         assert!(!args.iter().any(|a| a == "--max-time"));
+    }
+
+    #[tokio::test]
+    async fn verify_sha256_and_finalize_replaces_existing_final_file() {
+        // Regression: on Windows, `fs::rename` (and tokio's wrapper over it)
+        // replaces an existing destination instead of failing, so a stale
+        // final .gguf must not make a retry fail forever. Verified empirically
+        // against std::fs::rename on Windows (it replaced the destination).
+        let dir = std::env::temp_dir().join(format!(
+            "handcraft-download-replace-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        tokio::fs::create_dir_all(&dir)
+            .await
+            .expect("create temp dir");
+        let part_path = dir.join("model.gguf.part");
+        let final_path = dir.join("model.gguf");
+        let payload = b"GGUF-verified-payload".to_vec();
+        tokio::fs::write(&part_path, &payload)
+            .await
+            .expect("write part");
+        tokio::fs::write(&final_path, b"stale-final-content")
+            .await
+            .expect("write stale final");
+        let expected_sha256 = sha256_file_hex(&part_path).expect("hash part");
+
+        verify_sha256_and_finalize(
+            &part_path,
+            &final_path,
+            payload.len() as u64,
+            &expected_sha256,
+        )
+        .await
+        .expect("finalize replaces stale final");
+
+        assert_eq!(
+            tokio::fs::read(&final_path).await.expect("read final"),
+            payload
+        );
+        assert!(!part_path.exists());
+        let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 
     #[test]
