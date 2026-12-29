@@ -412,3 +412,247 @@ impl Drop for BackgroundRuntime {
         self.shutdown();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::sync::{Mutex, OnceLock, RwLock};
+    use std::time::{Duration, Instant};
+
+    use handcraft_core::assist::DefaultAssistService;
+    use handcraft_core::autostart::{Autostart, AutostartError};
+    use handcraft_core::bridge::{
+        BridgeError, CaptureTarget, CapturedText, ReplaceOutcome, TextBridge,
+    };
+    use handcraft_core::cache::{CacheService, DefaultCacheService, SqliteCacheStore};
+    use handcraft_core::catalog::Catalog;
+    use handcraft_core::db::Db;
+    use handcraft_core::engine_config::EngineConfigStore;
+    use handcraft_core::history::{DefaultHistoryService, HistoryService, SqliteHistoryStore};
+    use handcraft_core::inference::{InferenceEngine, SwitchableEngine, WorkerEngine};
+    use handcraft_core::models::{DefaultModelManager, ModelManager};
+    use handcraft_core::prefs::{Prefs, PrefsStore};
+    use handcraft_core::secret_vault::{SecretVault, VaultError, Zeroizing};
+    use handcraft_core::settings::{SettingsStore, SqliteSettingsStore};
+
+    use super::*;
+
+    struct MemVault(Mutex<HashMap<String, Vec<u8>>>);
+
+    impl Default for MemVault {
+        fn default() -> Self {
+            Self(Mutex::new(HashMap::new()))
+        }
+    }
+
+    impl SecretVault for MemVault {
+        fn get(&self, name: &str) -> Result<Option<Zeroizing<Vec<u8>>>, VaultError> {
+            Ok(self
+                .0
+                .lock()
+                .expect("lock")
+                .get(name)
+                .cloned()
+                .map(Zeroizing::new))
+        }
+
+        fn set(&self, name: &str, secret: &[u8]) -> Result<(), VaultError> {
+            self.0
+                .lock()
+                .expect("lock")
+                .insert(name.to_owned(), secret.to_vec());
+            Ok(())
+        }
+
+        fn delete(&self, name: &str) -> Result<(), VaultError> {
+            self.0.lock().expect("lock").remove(name);
+            Ok(())
+        }
+    }
+
+    struct DummyAutostart;
+
+    impl Autostart for DummyAutostart {
+        fn is_enabled(&self) -> Result<bool, AutostartError> {
+            Ok(false)
+        }
+
+        fn set_enabled(&self, _enabled: bool) -> Result<(), AutostartError> {
+            Ok(())
+        }
+    }
+
+    struct DummyBridge;
+
+    impl TextBridge for DummyBridge {
+        fn capture(&self) -> Result<CapturedText, BridgeError> {
+            Err(BridgeError::UnsupportedTarget("test".to_string()))
+        }
+
+        fn replace(
+            &self,
+            _target: &CaptureTarget,
+            _replacement: &str,
+        ) -> Result<ReplaceOutcome, BridgeError> {
+            Err(BridgeError::UnsupportedTarget("test".to_string()))
+        }
+
+        fn copy_to_clipboard(&self, _text: &str) -> Result<(), BridgeError> {
+            Err(BridgeError::UnsupportedTarget("test".to_string()))
+        }
+    }
+
+    /// A hermetic `AppState` for runtime tests: in-memory DB, real
+    /// SQLite-backed services, and dummy OS adapters. The handler under
+    /// test ignores the state, so no OS interaction is needed.
+    fn test_state() -> Arc<super::super::state::AppState> {
+        let db = Arc::new(Db::open_in_memory().expect("in-memory db"));
+        let settings: Arc<dyn SettingsStore> = Arc::new(SqliteSettingsStore::new(Arc::clone(&db)));
+        let vault: Arc<dyn SecretVault> = Arc::new(MemVault::default());
+        let cache: Arc<dyn CacheService> = Arc::new(DefaultCacheService::new(
+            Arc::new(SqliteCacheStore::new(Arc::clone(&db))),
+            Arc::clone(&vault),
+        ));
+        let history: Arc<dyn HistoryService> = Arc::new(DefaultHistoryService::new(
+            Arc::new(SqliteHistoryStore::new(Arc::clone(&db))),
+            Arc::clone(&vault),
+        ));
+        let worker = Arc::new(WorkerEngine::new(PathBuf::from("nonexistent-worker")));
+        let local: Arc<dyn InferenceEngine> = worker.clone();
+        let switch = Arc::new(SwitchableEngine::new(local));
+        let engine: Arc<dyn InferenceEngine> = switch.clone();
+        let models: Arc<dyn ModelManager> = Arc::new(
+            DefaultModelManager::new(Arc::clone(&db)).with_models_dir(PathBuf::from("models")),
+        );
+        let assist = Arc::new(DefaultAssistService::new(engine.clone(), cache.clone()));
+        let engine_cfg = Arc::new(EngineConfigStore::new(
+            Arc::clone(&settings),
+            Arc::clone(&vault),
+        ));
+        let prefs = Arc::new(PrefsStore::new(Arc::clone(&settings)));
+        let catalog = Arc::new(Catalog::load().expect("embedded catalog"));
+        Arc::new(super::super::state::AppState {
+            data_dir: PathBuf::from("."),
+            db,
+            settings,
+            cache,
+            history,
+            engine,
+            switch,
+            worker,
+            engine_cfg,
+            prefs,
+            api_command_hook: Arc::new(|_| {}),
+            prefs_cache: RwLock::new(Prefs::default()),
+            quiet_until: Mutex::new(Instant::now()),
+            auto: OnceLock::new(),
+            storage_writes: AtomicU64::new(0),
+            models,
+            assist,
+            autostart: Arc::new(DummyAutostart),
+            bridge: Arc::new(DummyBridge),
+            catalog,
+            probe: None,
+            has_discrete_gpu: false,
+            active_model: RwLock::new(None),
+            popup_session: Mutex::new(None),
+            popup_generation: AtomicU64::new(0),
+        })
+    }
+
+    /// Handler that records entry/completion around a fixed sleep.
+    fn sleeping_handler(
+        started: Arc<AtomicUsize>,
+        completed: Arc<AtomicUsize>,
+        delay: Duration,
+    ) -> impl Fn(
+        Arc<super::super::state::AppState>,
+        AppCommand,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+    + Send
+    + Sync
+    + 'static {
+        move |_state, _cmd| {
+            let started = Arc::clone(&started);
+            let completed = Arc::clone(&completed);
+            Box::pin(async move {
+                started.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(delay).await;
+                completed.fetch_add(1, Ordering::SeqCst);
+            })
+        }
+    }
+
+    fn wait_until_started(started: &AtomicUsize, expected: usize) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while started.load(Ordering::SeqCst) < expected {
+            assert!(
+                Instant::now() < deadline,
+                "handler did not start {expected} tasks (saw {})",
+                started.load(Ordering::SeqCst)
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn shutdown_drains_in_flight_commands() {
+        let started = Arc::new(AtomicUsize::new(0));
+        let completed = Arc::new(AtomicUsize::new(0));
+        let mut runtime = BackgroundRuntime::start(
+            test_state(),
+            sleeping_handler(
+                Arc::clone(&started),
+                Arc::clone(&completed),
+                Duration::from_millis(200),
+            ),
+        )
+        .expect("start runtime");
+        // The idle tick fires immediately on startup; baseline it out so
+        // only the commands sent below are counted.
+        wait_until_started(&started, 1);
+        let baseline = started.load(Ordering::SeqCst);
+        for _ in 0..3 {
+            runtime.send(AppCommand::CheckIdleUnload);
+        }
+        wait_until_started(&started, baseline + 3);
+        runtime.shutdown();
+        assert_eq!(
+            completed.load(Ordering::SeqCst),
+            baseline + 3,
+            "shutdown must drain in-flight handlers to completion"
+        );
+    }
+
+    #[test]
+    fn shutdown_returns_after_bound_with_stuck_command() {
+        let started = Arc::new(AtomicUsize::new(0));
+        let completed = Arc::new(AtomicUsize::new(0));
+        let mut runtime = BackgroundRuntime::start(
+            test_state(),
+            sleeping_handler(
+                Arc::clone(&started),
+                Arc::clone(&completed),
+                Duration::from_secs(30),
+            ),
+        )
+        .expect("start runtime");
+        wait_until_started(&started, 1);
+        let baseline = started.load(Ordering::SeqCst);
+        runtime.send(AppCommand::CheckIdleUnload);
+        wait_until_started(&started, baseline + 1);
+        let began = Instant::now();
+        runtime.shutdown();
+        let elapsed = began.elapsed();
+        assert!(
+            elapsed >= Duration::from_secs(4),
+            "shutdown returned before the 5s drain bound: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(8),
+            "shutdown must not hang on a stuck handler: {elapsed:?}"
+        );
+        assert_eq!(completed.load(Ordering::SeqCst), 0);
+    }
+}
