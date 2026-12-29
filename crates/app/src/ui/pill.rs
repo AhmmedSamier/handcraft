@@ -244,8 +244,65 @@ pub fn snap(
     )
 }
 
+/// Returns where the pill should move to avoid `anchor`, or `None` when it
+/// does not overlap. The candidate is tested against `work`'s top/bottom
+/// (not `0`), so secondary monitors with negative or offset origins work.
+pub fn step_away_position(
+    pos: (i32, i32),
+    size: (i32, i32),
+    anchor: ScreenRect,
+    work: (i32, i32, i32, i32),
+    pad: i32,
+) -> Option<(i32, i32)> {
+    let overlaps = pos.0 < anchor.x + anchor.width + pad
+        && pos.0 + size.0 > anchor.x - pad
+        && pos.1 < anchor.y + anchor.height + pad
+        && pos.1 + size.1 > anchor.y - pad;
+    if !overlaps {
+        return None;
+    }
+    let above = anchor.y - size.1 - pad;
+    if above >= work.1 {
+        return Some((pos.0, above));
+    }
+    let below = anchor.y + anchor.height + pad;
+    if below + size.1 <= work.1 + work.3 {
+        return Some((pos.0, below));
+    }
+    // Neither fits cleanly: clamp into the work area instead of leaving it.
+    Some((
+        pos.0,
+        below.clamp(work.1, (work.1 + work.3 - size.1).max(work.1)),
+    ))
+}
+
 fn monitor_key(work: (i32, i32, i32, i32)) -> String {
     format!("{}x{}@{},{}", work.2, work.3, work.0, work.1)
+}
+
+/// Settings key remembering the monitor the pill was last dropped on, so a
+/// restart can restore that monitor instead of always falling back to (0, 0).
+const LAST_PILL_MONITOR_KEY: &str = "pill.last_monitor";
+
+/// Parses a [`monitor_key`] (`"WxH@x,y"`) back into a work area tuple.
+fn parse_monitor_key(key: &str) -> Option<(i32, i32, i32, i32)> {
+    let (size, origin) = key.split_once('@')?;
+    let (w, h) = size.split_once('x')?;
+    let (x, y) = origin.split_once(',')?;
+    Some((
+        x.parse().ok()?,
+        y.parse().ok()?,
+        w.parse().ok()?,
+        h.parse().ok()?,
+    ))
+}
+
+/// Work area of the monitor the pill was last dropped on, if recorded and
+/// still present.
+fn stored_last_work(state: &AppState) -> Option<(i32, i32, i32, i32)> {
+    let key = state.settings.get(LAST_PILL_MONITOR_KEY).ok().flatten()?;
+    let (_, _, x, y) = parse_monitor_key(&key)?;
+    shell::work_area_at(x, y)
 }
 
 fn hwnd_of(window: &slint::Window) -> Option<isize> {
@@ -272,6 +329,13 @@ pub struct PillUi {
     hover: bool,
     window_size: (f32, f32),
     home: (i32, i32),
+    /// Work area of the monitor `home` belongs to (restored, not primary).
+    home_work: Option<(i32, i32, i32, i32)>,
+    /// Last caret anchor seen, used to pick the home monitor.
+    last_anchor: Option<ScreenRect>,
+    /// Temporary avoid-caret position, preserved by `resize_to` until the
+    /// pill returns to rest. Not persisted as `home`.
+    avoid_position: Option<(i32, i32)>,
     gate: SoundGate,
     reduced_motion: bool,
     fullscreen: bool,
@@ -461,6 +525,9 @@ pub fn install(
         hover: false,
         window_size: (36.0, 10.0),
         home: (0, 0),
+        home_work: None,
+        last_anchor: None,
+        avoid_position: None,
         gate: SoundGate::default(),
         reduced_motion: shell::prefers_reduced_motion(),
         fullscreen: false,
@@ -672,11 +739,30 @@ impl PillUi {
     // ---- placement ----------------------------------------------------------------------
 
     fn current_work_area(&self) -> (i32, i32, i32, i32) {
+        if let Some(work) = self.home_work {
+            return work;
+        }
         shell::work_area_at(self.home.0, self.home.1).unwrap_or((0, 0, 1920, 1040))
     }
 
     fn place_home(&mut self) {
-        let work = shell::work_area_at(0, 0).unwrap_or((0, 0, 1920, 1040));
+        self.avoid_position = None;
+        // Resolve from the caret / last-known position, not the primary
+        // monitor at (0,0), so a saved position on a secondary monitor is
+        // restored on that monitor.
+        let work = self
+            .last_anchor
+            .and_then(|a| shell::work_area_at(a.x, a.y))
+            .or_else(|| {
+                let pos = self.pill.window().position();
+                (pos.x != 0 || pos.y != 0)
+                    .then(|| shell::work_area_at(pos.x, pos.y))
+                    .flatten()
+            })
+            .or_else(|| stored_last_work(&self.state))
+            .or_else(|| shell::work_area_at(self.home.0, self.home.1))
+            .unwrap_or((0, 0, 1920, 1040));
+        self.home_work = Some(work);
         let key = monitor_key(work);
         let (fx, fy) = self
             .state
@@ -693,18 +779,15 @@ impl PillUi {
         self.apply_position(size);
     }
 
-    /// Puts the window at its home spot, pulled inside the work area for a window of `size`.
-    /// Home is never overwritten by the pull, so the pill returns when it shrinks again.
+    /// Puts the window at its home spot (or the temporary avoid-caret spot
+    /// while one is active), pulled inside that monitor's work area for a
+    /// window of `size`. Home is never overwritten by the pull, so the pill
+    /// returns when it shrinks again.
     fn apply_position(&self, size: (i32, i32)) {
         let work = self.current_work_area();
-        let x = self
-            .home
-            .0
-            .clamp(work.0, (work.0 + work.2 - size.0).max(work.0));
-        let y = self
-            .home
-            .1
-            .clamp(work.1, (work.1 + work.3 - size.1).max(work.1));
+        let base = self.avoid_position.unwrap_or(self.home);
+        let x = base.0.clamp(work.0, (work.0 + work.2 - size.0).max(work.0));
+        let y = base.1.clamp(work.1, (work.1 + work.3 - size.1).max(work.1));
         self.pill.window().set_position(PhysicalPosition::new(x, y));
     }
 
@@ -725,8 +808,13 @@ impl PillUi {
 
     fn drop_here(&mut self) {
         let pos = self.pill.window().position();
-        self.home = (pos.x, pos.y);
-        let work = self.current_work_area();
+        self.avoid_position = None;
+        // Persist under the monitor the drop actually landed on, not the
+        // monitor `home` was previously on.
+        let work = shell::work_area_at(pos.x, pos.y)
+            .or(self.home_work)
+            .unwrap_or((0, 0, 1920, 1040));
+        self.home_work = Some(work);
         let size = self.physical_size(self.window_size);
         let ((x, y), (fx, fy)) = snap((pos.x, pos.y), size, work);
         self.home = (x, y);
@@ -737,6 +825,12 @@ impl PillUi {
             .set_pill_position(&monitor_key(work), fx, fy)
         {
             tracing::warn!(error = %err, "failed to remember the pill position");
+        } else if let Err(err) = self
+            .state
+            .settings
+            .set(LAST_PILL_MONITOR_KEY, &monitor_key(work))
+        {
+            tracing::warn!(error = %err, "failed to remember the pill monitor");
         }
     }
 
@@ -781,6 +875,7 @@ impl PillUi {
         if self.view.mode == "suggest" {
             self.rt.send(AppCommand::SuggestionVisible(false));
         }
+        self.avoid_position = None;
         self.revert.stop();
         self.working_since = None;
         self.view = PillView::idle();
@@ -837,24 +932,24 @@ impl PillUi {
         let pos = self.pill.window().position();
         let (w, h) = self.physical_size(size);
         let pad = 24;
-        let overlaps = pos.x < a.x + a.width + pad
-            && pos.x + w > a.x - pad
-            && pos.y < a.y + a.height + pad
-            && pos.y + h > a.y - pad;
-        if overlaps {
-            let above = a.y - h - pad;
-            let y = if above > 0 {
-                above
-            } else {
-                a.y + a.height + pad
-            };
+        let work = shell::work_area_at(a.x, a.y).unwrap_or_else(|| self.current_work_area());
+        if let Some(new_pos) = step_away_position((pos.x, pos.y), (w, h), a, work, pad) {
+            // Remember the monitor and the offset, so the `resize_to`
+            // that follows (via `apply_position`) preserves it instead of
+            // snapping straight back to `home` on top of the caret.
+            self.home_work = Some(work);
+            self.last_anchor = Some(a);
+            self.avoid_position = Some(new_pos);
             self.pill
                 .window()
-                .set_position(PhysicalPosition::new(pos.x, y));
+                .set_position(PhysicalPosition::new(new_pos.0, new_pos.1));
         }
     }
 
     fn apply_status(&mut self, status: &AutoStatus, anchor: Option<ScreenRect>) {
+        if let Some(a) = anchor {
+            self.last_anchor = Some(a);
+        }
         // The pill remembers that setup is needed so rest state invites setup.
         match status {
             AutoStatus::NeedsSetup => self.needs_setup = true,
@@ -1112,6 +1207,50 @@ mod tests {
         let ((x, y), _) = snap((5000, -300), (100, 28), work);
         assert!(x <= 1920 - 100);
         assert!(y >= 0);
+    }
+
+    #[test]
+    fn step_away_uses_work_area_top_not_zero() {
+        // Work area starts at y=100 (offset monitor): a candidate at y=28
+        // is above the work area even though it is > 0.
+        let work = (-1920, 100, 1920, 1040);
+        let anchor = ScreenRect {
+            x: -1000,
+            y: 80,
+            width: 10,
+            height: 20,
+        };
+        let moved = step_away_position((-1000, 80), (200, 28), anchor, work, 24);
+        assert_eq!(moved, Some((-1000, 80 + 20 + 24)));
+    }
+
+    #[test]
+    fn step_away_moves_above_when_it_fits_and_stays_put_otherwise() {
+        let work = (0, 0, 1920, 1040);
+        let anchor = ScreenRect {
+            x: 100,
+            y: 300,
+            width: 10,
+            height: 20,
+        };
+        assert_eq!(
+            step_away_position((100, 300), (200, 28), anchor, work, 24),
+            Some((100, 300 - 28 - 24))
+        );
+        assert_eq!(
+            step_away_position((1500, 100), (200, 28), anchor, work, 24),
+            None
+        );
+    }
+
+    #[test]
+    fn monitor_key_round_trips_including_negative_origins() {
+        assert_eq!(
+            parse_monitor_key(&monitor_key((-1920, 100, 1920, 1040))),
+            Some((-1920, 100, 1920, 1040))
+        );
+        assert_eq!(parse_monitor_key("1920x1080"), None);
+        assert_eq!(parse_monitor_key("garbage"), None);
     }
 
     #[test]

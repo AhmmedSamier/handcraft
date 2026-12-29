@@ -112,6 +112,13 @@ pub fn format_tray_status(status: &EngineStatus) -> String {
     }
 }
 
+/// Serializes hotkey persistence so concurrently dispatched saves cannot
+/// commit out of order (a stale save overwriting a newer binding).
+fn hotkey_save_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
 /// Dispatches an [`AppCommand`] to the appropriate feature handler.
 pub fn dispatch_command(
     state: Arc<AppState>,
@@ -248,6 +255,19 @@ pub fn dispatch_command(
                 models::handle_import_gguf_dialog(state, main_weak).await;
             }
             AppCommand::CheckIdleUnload => {
+                // A second launch leaves an activation signal file; surface
+                // the main window here, on the existing idle tick.
+                if crate::bootstrap::instance::take_activation_request(&state.data_dir) {
+                    let weak = main_weak.clone();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(win) = weak.upgrade() {
+                            // Intentionally ignore: showing is best-effort.
+                            let _ = win.show();
+                            win.set_acrylic(apply_window_glass(win.window()));
+                            win.set_window_active(true);
+                        }
+                    });
+                }
                 state.engine.unload_if_idle().await;
                 tray_slot.update_for_engine(&state.engine.status());
             }
@@ -270,17 +290,55 @@ pub fn dispatch_command(
                 tray_slot.update_auto_enabled(state.prefs_now().auto_enabled);
             }
             AppCommand::TogglePill => auto::handle_toggle_pill(state, main_weak).await,
-            AppCommand::SavePrefs(prefs) => {
+            AppCommand::SavePrefs { prefs, report } => {
                 let enabled = prefs.auto_enabled;
-                auto::handle_save_prefs(Arc::clone(&state), *prefs).await;
-                auto::push_storage_status(&state, &main_weak);
-                tray_slot.update_auto_enabled(enabled);
+                match auto::handle_save_prefs(Arc::clone(&state), *prefs).await {
+                    Ok(()) => {
+                        auto::push_storage_status(&state, &main_weak);
+                        tray_slot.update_auto_enabled(enabled);
+                        if report {
+                            let weak = main_weak.clone();
+                            let _ = slint::invoke_from_event_loop(move || {
+                                if let Some(win) = weak.upgrade() {
+                                    win.set_settings_dirty(false);
+                                }
+                            });
+                            toast::show_toast(&main_weak, "Settings saved", ToastKind::Success);
+                        } else {
+                            // Keep the settings page in step with what is
+                            // durably stored (covers the api-consent path).
+                            auto::push_prefs(&main_weak, &state.prefs_now());
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "failed to save preferences");
+                        if report {
+                            let weak = main_weak.clone();
+                            let _ = slint::invoke_from_event_loop(move || {
+                                if let Some(win) = weak.upgrade() {
+                                    win.set_settings_dirty(true);
+                                }
+                            });
+                            toast::show_toast(
+                                &main_weak,
+                                format!("Could not save settings: {err}"),
+                                ToastKind::Error,
+                            );
+                        } else {
+                            // Restore the page from the last durable prefs
+                            // instead of leaving unsaved values displayed
+                            // as if they had been stored.
+                            auto::push_prefs(&main_weak, &state.prefs_now());
+                        }
+                    }
+                }
             }
             AppCommand::SaveHotkey {
                 action,
                 binding,
                 rollback,
             } => {
+                let _hotkey_guard = hotkey_save_lock().lock().await;
                 let settings = Arc::clone(&state.settings);
                 let b_save = binding.clone();
                 let res = tokio::task::spawn_blocking(move || {
@@ -312,16 +370,13 @@ pub fn dispatch_command(
                 old_a,
                 old_b,
             } => {
+                let _hotkey_guard = hotkey_save_lock().lock().await;
                 let settings = Arc::clone(&state.settings);
                 let res = tokio::task::spawn_blocking(move || {
-                    handcraft_core::hotkeys::save_binding(settings.as_ref(), a, new_a.as_ref())
-                        .and_then(|()| {
-                            handcraft_core::hotkeys::save_binding(
-                                settings.as_ref(),
-                                b,
-                                new_b.as_ref(),
-                            )
-                        })
+                    handcraft_core::hotkeys::save_bindings(
+                        settings.as_ref(),
+                        &[(a, new_a.as_ref()), (b, new_b.as_ref())],
+                    )
                 })
                 .await;
                 if !matches!(res, Ok(Ok(()))) {
@@ -340,16 +395,17 @@ pub fn dispatch_command(
                 bindings,
                 old_bindings,
             } => {
+                let _hotkey_guard = hotkey_save_lock().lock().await;
                 let settings = Arc::clone(&state.settings);
                 let res = tokio::task::spawn_blocking(move || {
-                    for (action, binding) in bindings {
-                        handcraft_core::hotkeys::save_binding(
-                            settings.as_ref(),
-                            action,
-                            binding.as_ref(),
-                        )?;
-                    }
-                    Ok::<(), handcraft_core::settings::SettingsError>(())
+                    let pairs: Vec<(
+                        handcraft_core::hotkeys::HotkeyAction,
+                        Option<&handcraft_core::hotkeys::Binding>,
+                    )> = bindings
+                        .iter()
+                        .map(|(action, binding)| (*action, binding.as_ref()))
+                        .collect();
+                    handcraft_core::hotkeys::save_bindings(settings.as_ref(), &pairs)
                 })
                 .await;
                 if !matches!(res, Ok(Ok(()))) {
@@ -626,15 +682,24 @@ pub fn run_gui(
         "tray_ready"
     );
 
+    let has_tray = tray.is_some();
     let weak_close = window.as_weak();
     window.window().on_close_requested(move || {
         hotkey::cancel_recording(None);
         if let Some(win) = weak_close.upgrade() {
             push_hotkeys(&win);
             win.set_window_active(false);
-            // Intentionally ignore: hiding the window is best-effort on close request.
-            let _ = win.hide();
+            if has_tray {
+                // Only hide to tray when there is a tray icon to restore
+                // from; without one, hiding would strand an invisible
+                // process, so quit the loop instead.
+                // Intentionally ignore: hiding the window is best-effort on close request.
+                let _ = win.hide();
+                return CloseRequestResponse::HideWindow;
+            }
         }
+        // Intentionally ignore: quit only fails if no loop is running.
+        let _ = slint::quit_event_loop();
         CloseRequestResponse::HideWindow
     });
 
@@ -720,7 +785,9 @@ pub fn run_gui(
         rt.send(AppCommand::LoadSetupPage);
     }
 
-    if !start_in_tray || show_setup {
+    if !start_in_tray || show_setup || tray.is_none() {
+        // --tray startup hides only when a tray icon actually exists to
+        // restore from; a failed tray creation must show the window.
         window.show()?;
         window.set_acrylic(apply_window_glass(window.window()));
         window.set_window_active(true);
@@ -789,7 +856,10 @@ fn wire_callbacks(
         window.on_prefs_changed(move || {
             if let Some(win) = weak.upgrade() {
                 let prefs = auto::prefs_from_window(&win, &state.prefs_now());
-                rt.send(AppCommand::SavePrefs(Box::new(prefs)));
+                rt.send(AppCommand::SavePrefs {
+                    prefs: Box::new(prefs),
+                    report: false,
+                });
             }
         });
     }
@@ -800,9 +870,12 @@ fn wire_callbacks(
         window.on_save_prefs(move || {
             if let Some(win) = weak.upgrade() {
                 let prefs = auto::prefs_from_window(&win, &state.prefs_now());
-                rt.send(AppCommand::SavePrefs(Box::new(prefs)));
-                win.set_settings_dirty(false);
-                toast::show_toast(&weak, "Settings saved", toast::ToastKind::Success);
+                // Dirty flag and success toast are applied by the dispatch
+                // only after the durable write succeeds.
+                rt.send(AppCommand::SavePrefs {
+                    prefs: Box::new(prefs),
+                    report: true,
+                });
             }
         });
     }
@@ -818,14 +891,17 @@ fn wire_callbacks(
     }
     {
         let rt = Rc::clone(rt);
-        let weak = window.as_weak();
         let state = Arc::clone(state);
         window.on_api_consent_accepted(move || {
             let mut prefs = state.prefs_now();
             prefs.api_auto_opt_in = true;
             prefs.rules.api_all_apps = true;
-            rt.send(AppCommand::SavePrefs(Box::new(prefs.clone())));
-            auto::push_prefs(&weak, &prefs);
+            // No optimistic push: the dispatch pushes the durable prefs on
+            // success and restores the last saved prefs on failure.
+            rt.send(AppCommand::SavePrefs {
+                prefs: Box::new(prefs),
+                report: false,
+            });
         });
     }
     {

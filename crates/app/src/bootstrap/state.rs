@@ -103,6 +103,9 @@ pub struct AppState {
     pub active_model: RwLock<Option<ModelConfig>>,
     /// Active popup session state.
     pub popup_session: Mutex<Option<ActivePopupSession>>,
+    /// Monotonic generation of the latest hotkey popup run; stale runs check
+    /// this after every await before mutating the session or display.
+    pub popup_generation: std::sync::atomic::AtomicU64,
 }
 
 impl AppState {
@@ -205,6 +208,7 @@ impl AppState {
             has_discrete_gpu,
             active_model: RwLock::new(initial_model),
             popup_session: Mutex::new(None),
+            popup_generation: std::sync::atomic::AtomicU64::new(0),
         }))
     }
 
@@ -313,15 +317,34 @@ impl AppState {
         }
     }
 
-    /// Saves preferences and updates the cache.
-    pub fn set_prefs(&self, prefs: Prefs) {
-        if let Err(err) = self.prefs.save(&prefs) {
-            tracing::warn!(error = %err, "failed to save preferences");
-        }
+    /// Saves preferences and updates the cache only after the durable write
+    /// succeeds. Returns the persistence error unchanged on failure so
+    /// callers do not report success for unsaved preferences.
+    pub fn set_prefs(&self, prefs: Prefs) -> Result<(), handcraft_core::settings::SettingsError> {
+        self.prefs.save(&prefs)?;
         match self.prefs_cache.write() {
             Ok(mut g) => *g = prefs,
             Err(p) => *p.into_inner() = prefs,
         }
+        Ok(())
+    }
+
+    /// Advances the popup generation and returns the new value.
+    pub fn next_popup_generation(&self) -> u64 {
+        self.popup_generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1
+    }
+
+    /// Returns the current popup generation.
+    pub fn current_popup_generation(&self) -> u64 {
+        self.popup_generation
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Returns `true` while `generation` is still the latest popup run.
+    pub fn popup_generation_is_current(&self, generation: u64) -> bool {
+        self.current_popup_generation() == generation
     }
 
     /// Marks the next `millis` of input as ours (a paste or an undo), not the person typing.

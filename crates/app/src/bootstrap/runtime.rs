@@ -239,8 +239,15 @@ pub enum AppCommand {
     ToggleAuto,
     /// Hide or show the pill.
     TogglePill,
-    /// Save preferences edited in Settings.
-    SavePrefs(Box<handcraft_core::prefs::Prefs>),
+    /// Save preferences edited in Settings. `report` marks the explicit
+    /// Save button / tab-switch path, whose dirty flag and toast must only
+    /// change after the durable write succeeds.
+    SavePrefs {
+        /// Preferences to persist.
+        prefs: Box<handcraft_core::prefs::Prefs>,
+        /// Whether to clear the dirty flag and toast on success.
+        report: bool,
+    },
     /// Persist one hotkey binding; roll back to `rollback` on failure.
     SaveHotkey {
         action: handcraft_core::hotkeys::HotkeyAction,
@@ -315,30 +322,55 @@ impl BackgroundRuntime {
                     let handler = Arc::new(on_command);
                     let mut idle_tick = tokio::time::interval(IDLE_CHECK_INTERVAL);
                     idle_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                    // Track every spawned command so shutdown can drain it
+                    // instead of dropping in-flight work (e.g. hotkey saves).
+                    let mut in_flight: Vec<tokio::task::JoinHandle<()>> = Vec::new();
                     loop {
                         tokio::select! {
                             maybe_cmd = rx.recv() => match maybe_cmd {
                                 Some(AppCommand::Shutdown) | None => break,
                                 Some(cmd) => {
+                                    // Prune finished tasks so the drain list
+                                    // tracks only genuinely in-flight work.
+                                    in_flight.retain(|h| !h.is_finished());
                                     let st = Arc::clone(&state);
                                     let h = Arc::clone(&handler);
-                                    tokio::spawn(async move {
+                                    in_flight.push(tokio::spawn(async move {
                                         h(st, cmd).await;
-                                    });
+                                    }));
                                 }
                             },
                             _ = idle_tick.tick() => {
+                                in_flight.retain(|h| !h.is_finished());
                                 let st = Arc::clone(&state);
                                 let h = Arc::clone(&handler);
-                                tokio::spawn(async move {
+                                in_flight.push(tokio::spawn(async move {
                                     h(st, AppCommand::CheckIdleUnload).await;
-                                });
+                                }));
                             }
                             changed = shutdown_rx.changed() => {
                                 if changed.is_err() || *shutdown_rx.borrow() {
                                     break;
                                 }
                             }
+                        }
+                    }
+                    // Bounded drain: await in-flight tasks, but never hang
+                    // shutdown on a stuck one. Remaining handles are dropped
+                    // (detached) once the deadline passes.
+                    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                    for handle in in_flight {
+                        if handle.is_finished() {
+                            let _ = handle.await;
+                            continue;
+                        }
+                        let remaining =
+                            deadline.saturating_duration_since(tokio::time::Instant::now());
+                        if remaining.is_zero() {
+                            break;
+                        }
+                        if tokio::time::timeout(remaining, handle).await.is_err() {
+                            break;
                         }
                     }
                 });
