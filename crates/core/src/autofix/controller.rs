@@ -407,11 +407,9 @@ impl AutoFixController {
                 rx,
             });
         }
-        let request = if cloud {
-            request.primary_only().trust_language()
-        } else {
-            request.primary_only()
-        };
+        // Never trust the language here: the assist service's language gate
+        // must apply to auto-mode requests like every other path.
+        let request = request.primary_only();
         let (ev_tx, mut ev_rx) = mpsc::channel::<AssistEvent>(16);
         let id = self.deps.assist.start(request, ev_tx);
         self.lock().active_request = Some(id);
@@ -680,11 +678,10 @@ impl AutoFixController {
                 self.emit(AutoStatus::Idle, anchor);
                 return;
             };
-            let request = if cloud {
-                request.primary_only().trust_language()
-            } else {
-                request.primary_only()
-            };
+            // Never trust the language here: the assist service's language
+            // gate is the backstop for non-English text (the Tier-0 gate
+            // above only runs when a word lookup is available).
+            let request = request.primary_only();
             let (tx, mut rx) = mpsc::channel::<AssistEvent>(16);
             let id = self.deps.assist.start(request, tx);
             self.lock().active_request = Some(id);
@@ -1274,6 +1271,7 @@ mod tests {
         script: Script,
         calls: AtomicUsize,
         primary_only_seen: Mutex<Vec<bool>>,
+        skip_language_gate_seen: Mutex<Vec<bool>>,
         requests_seen: Mutex<Vec<String>>,
         delay: Duration,
         words: Option<Arc<dyn crate::fastpath::WordLookup>>,
@@ -1285,6 +1283,7 @@ mod tests {
                 script,
                 calls: AtomicUsize::new(0),
                 primary_only_seen: Mutex::new(Vec::new()),
+                skip_language_gate_seen: Mutex::new(Vec::new()),
                 requests_seen: Mutex::new(Vec::new()),
                 delay: Duration::ZERO,
                 words: None,
@@ -1296,6 +1295,7 @@ mod tests {
                 script,
                 calls: AtomicUsize::new(0),
                 primary_only_seen: Mutex::new(Vec::new()),
+                skip_language_gate_seen: Mutex::new(Vec::new()),
                 requests_seen: Mutex::new(Vec::new()),
                 delay: Duration::ZERO,
                 words: Some(words),
@@ -1314,6 +1314,10 @@ mod tests {
                 .lock()
                 .expect("lock")
                 .push(request.primary_only);
+            self.skip_language_gate_seen
+                .lock()
+                .expect("lock")
+                .push(request.skip_language_gate);
             self.requests_seen
                 .lock()
                 .expect("lock")
@@ -1418,6 +1422,47 @@ mod tests {
         assert_eq!(
             r.assist.primary_only_seen.lock().expect("l").as_slice(),
             [true]
+        );
+        assert_eq!(
+            r.assist
+                .skip_language_gate_seen
+                .lock()
+                .expect("l")
+                .as_slice(),
+            [false]
+        );
+    }
+
+    #[tokio::test]
+    async fn cloud_auto_request_does_not_skip_the_language_gate() {
+        // The stub has no word lookup, so the Tier-0 gate in `on_pause` does
+        // not run: the assist service's language gate is the only backstop.
+        // Cloud requests must therefore be built with
+        // `skip_language_gate == false`, like the popup/setup paths.
+        let mut prefs = Prefs {
+            api_auto_opt_in: true,
+            ..Prefs::default()
+        };
+        prefs.rules.api_all_apps = true;
+        let r = rig(
+            StubBridge::new(TYPO),
+            StubAssist::new(Script::Ready("I received your message yesterday.")),
+            Readiness::Api { provider: "OpenAI" },
+            prefs,
+        );
+        r.controller.on_pause().await;
+        assert_eq!(r.assist.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            r.assist.primary_only_seen.lock().expect("l").as_slice(),
+            [true]
+        );
+        assert_eq!(
+            r.assist
+                .skip_language_gate_seen
+                .lock()
+                .expect("l")
+                .as_slice(),
+            [false]
         );
     }
 
@@ -1557,6 +1602,7 @@ mod tests {
             script: Script::Ready("I received your message yesterday."),
             calls: AtomicUsize::new(0),
             primary_only_seen: Mutex::new(Vec::new()),
+            skip_language_gate_seen: Mutex::new(Vec::new()),
             requests_seen: Mutex::new(Vec::new()),
             delay: Duration::from_millis(150),
             words: None,
@@ -1749,6 +1795,14 @@ mod tests {
         r.controller.on_pause().await;
 
         assert_eq!(r.assist.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            r.assist
+                .skip_language_gate_seen
+                .lock()
+                .expect("l")
+                .as_slice(),
+            [false]
+        );
         assert_eq!(
             r.bridge.replaced.lock().expect("l").as_slice(),
             [(

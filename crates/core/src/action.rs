@@ -114,12 +114,6 @@ impl AssistRequest {
         self
     }
 
-    /// Lets the engine judge the language itself instead of the offline dictionary check.
-    pub fn trust_language(mut self) -> Self {
-        self.skip_language_gate = true;
-        self
-    }
-
     /// Validates input length, non-blankness, and action-specific instruction rules.
     pub fn validate(&self) -> Result<(), ActionError> {
         if self.text.is_blank() {
