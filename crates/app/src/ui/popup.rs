@@ -4,18 +4,18 @@ use std::time::{Duration, Instant};
 
 use handcraft_core::action::{Action, ActionError, AssistRequest};
 use handcraft_core::assist::{AssistEvent, AssistRequestId, AssistService};
+use handcraft_core::autofix::{AppRules, Refusal};
 use handcraft_core::bridge::{BridgeError, ReplaceOutcome};
 use handcraft_core::cache::{CacheStore, SqliteCacheStore};
 use handcraft_core::constant::{AUTO_FIX_ON_OPEN, LLM_MAX_INPUT_CHARS, MAX_SUGGESTIONS};
-use handcraft_core::inference::RuntimeParams;
+use handcraft_core::inference::{EngineStatus, RuntimeParams};
 use handcraft_core::text::UserText;
 use slint::{ComponentHandle, ModelRc, PhysicalPosition, SharedString, VecModel, Weak};
 use tokio::sync::mpsc;
 
 use crate::bootstrap::state::{ActivePopupSession, AppState};
-use crate::ui::toast::{ToastKind, show_toast};
 use crate::ui::{pill, underline};
-use crate::{MainWindow, PopupSuggestion, PopupWindow};
+use crate::{PopupSuggestion, PopupWindow};
 
 /// Delay before warming the cache index on `--tray` startup.
 const INDEX_WARM_DELAY: Duration = Duration::from_secs(15);
@@ -138,7 +138,20 @@ pub enum CardStatus {
     Empty,
 }
 
+/// Status text shown when typing an instruction cancels a running stream.
+pub const CANCELLED_STATUS_TEXT: &str = "Cancelled — press Enter to generate";
+
 impl CardStatus {
+    /// `true` only for finished cards whose text may be applied.
+    ///
+    /// `Truncated` cards are usable only because the UI labels them
+    /// "Cut off" — an explicit warning that the result was incomplete.
+    /// `Streaming` and `Retrying` cards hold partial text and must never
+    /// be applied, even if a stale button activation races the stream.
+    pub fn is_usable(self) -> bool {
+        matches!(self, Self::Ready | Self::Truncated)
+    }
+
     /// Returns the Slint string identifier for this card status.
     pub fn as_str(self) -> &'static str {
         match self {
@@ -168,6 +181,65 @@ impl PopupCard {
     }
 }
 
+/// `true` when `card` holds a finished, non-empty result that may be applied.
+///
+/// This is the Rust mirror of the Slint `button-enabled` gate on suggestion
+/// cards; the handler checks it again so a partial stream can never be
+/// applied even if a click races the UI update.
+pub fn card_is_usable(card: &PopupCard) -> bool {
+    card.status.is_usable() && !card.text.trim().is_empty()
+}
+
+/// Initial popup status for a hotkey run.
+///
+/// A cold start with a local model that is not loaded yet shows
+/// `LoadingModel` ("Loading model…") instead of the bare working spinner;
+/// the caller transitions it to `Working` once the load task finishes.
+pub fn initial_popup_status(
+    ready: bool,
+    has_local_model: bool,
+    engine_ready: bool,
+    over_llm_limit: bool,
+) -> PopupStatus {
+    if !ready {
+        PopupStatus::NoModel
+    } else if over_llm_limit {
+        PopupStatus::Done
+    } else if has_local_model && !engine_ready {
+        PopupStatus::LoadingModel
+    } else {
+        PopupStatus::Working
+    }
+}
+
+/// Refusal message when the captured process is on the auto-mode `NEVER`
+/// blocklist (terminals, password managers, Handcraft itself).
+///
+/// Reuses [`AppRules::check`] with `cloud = false` so only the
+/// `Unsupported` refusal (the `NEVER` list, or an unidentifiable process)
+/// blocks the manual popup; user-paused apps and API allow-lists are
+/// auto-mode concerns and do not block an explicit hotkey press.
+pub fn popup_blocklist_refusal(rules: &AppRules, process_name: &str) -> Option<&'static str> {
+    match rules.check(process_name, false) {
+        Err(Refusal::Unsupported) => Some("Terminals and password managers aren't supported."),
+        _ => None,
+    }
+}
+
+/// Lower-case executable name for `pid`, Windows only.
+///
+/// Non-Windows builds have no process-name lookup in the app crate, so the
+/// blocklist check is skipped there (the app is Windows-only in practice).
+#[cfg(target_os = "windows")]
+fn process_name_for_pid(pid: u32) -> Option<String> {
+    handcraft_os::windows::activity::process_name(pid)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn process_name_for_pid(_pid: u32) -> Option<String> {
+    None
+}
+
 /// View model pushed to `PopupWindow` from the UI controller.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PopupState {
@@ -180,8 +252,8 @@ pub struct PopupState {
     pub model_name: String,
     pub status_text: String,
     pub error_message: String,
-    pub instruction_enabled: bool,
-    pub improve_prompt_enabled: bool,
+    pub error_retryable: bool,
+    pub error_show_setup: bool,
     pub show_more_button: bool,
     pub more_enabled: bool,
 }
@@ -198,8 +270,8 @@ impl Default for PopupState {
             model_name: String::new(),
             status_text: String::new(),
             error_message: String::new(),
-            instruction_enabled: true,
-            improve_prompt_enabled: true,
+            error_retryable: false,
+            error_show_setup: false,
             show_more_button: false,
             more_enabled: false,
         }
@@ -268,8 +340,8 @@ pub fn apply_popup_state(window: &PopupWindow, state: &PopupState) {
     window.set_model_name(SharedString::from(state.model_name.as_str()));
     window.set_status_text(SharedString::from(state.status_text.as_str()));
     window.set_error_message(SharedString::from(state.error_message.as_str()));
-    window.set_instruction_enabled(state.instruction_enabled);
-    window.set_improve_prompt_enabled(state.improve_prompt_enabled);
+    window.set_error_retryable(state.error_retryable);
+    window.set_error_show_setup(state.error_show_setup);
     window.set_show_more_button(state.show_more_button);
     window.set_more_enabled(state.more_enabled);
     window.set_reduced_motion(handcraft_os::shell::prefers_reduced_motion());
@@ -331,7 +403,14 @@ pub async fn handle_hotkey_pressed(state: Arc<AppState>, popup_weak: Weak<PopupW
         Err(err) => {
             tracing::error!(error = %err, "capture task panicked");
             if state.popup_generation_is_current(generation) {
-                show_error_popup(&popup_weak, "Text capture failed unexpectedly.");
+                let anchor = caret_anchor_fallback(&state).await;
+                show_error_popup(
+                    &popup_weak,
+                    "Text capture failed unexpectedly.",
+                    anchor,
+                    true,
+                    false,
+                );
             }
             return;
         }
@@ -349,18 +428,42 @@ pub async fn handle_hotkey_pressed(state: Arc<AppState>, popup_weak: Weak<PopupW
                 tracing::info!(error = %err, "capture rejected");
             }
             let msg = bridge_error_message(&err);
-            show_error_popup(&popup_weak, msg);
+            let anchor = caret_anchor_fallback(&state).await;
+            // Password fields will refuse again on retry; other capture
+            // failures (no selection, transient UIA) are worth retrying.
+            show_error_popup(
+                &popup_weak,
+                msg,
+                anchor,
+                !matches!(err, BridgeError::PasswordField),
+                false,
+            );
             return;
         }
     };
 
-    let anchor = captured
-        .anchor
-        .map(|r| Point {
-            x: r.x,
-            y: r.y.saturating_add(r.height),
-        })
-        .unwrap_or(Point { x: 200, y: 200 });
+    let anchor = captured.anchor.map(|r| Point {
+        x: r.x,
+        y: r.y.saturating_add(r.height),
+    });
+
+    // NEVER blocklist (terminals, password managers, Handcraft itself):
+    // the bridge only rejects known terminal window classes, so consult
+    // the same AppRules the auto-mode path uses, keyed by the captured
+    // process. Refuse before any assist request or display.
+    #[cfg(target_os = "windows")]
+    {
+        let process_name = process_name_for_pid(captured.target.process_id).unwrap_or_default();
+        if let Some(msg) = popup_blocklist_refusal(&state.prefs_now().rules, &process_name) {
+            tracing::info!(process_name = %process_name, "popup capture refused by blocklist");
+            show_error_popup(&popup_weak, msg, anchor, false, false);
+            return;
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = process_name_for_pid(captured.target.process_id);
+
+    let anchor = anchor.unwrap_or(Point { x: 200, y: 200 });
     let work_area = work_area_for_point(anchor);
     let pos = place_popup(
         anchor,
@@ -381,21 +484,22 @@ pub async fn handle_hotkey_pressed(state: Arc<AppState>, popup_weak: Weak<PopupW
         .map(|c| c.id)
         .unwrap_or_default();
 
+    let over_llm_limit = captured.text.expose().chars().count() > LLM_MAX_INPUT_CHARS;
+    let engine_ready = matches!(state.engine.status(), EngineStatus::Ready { .. });
     let mut view = PopupState {
-        status: if state.readiness().is_ready() {
-            PopupStatus::Working
-        } else {
-            PopupStatus::NoModel
-        },
+        status: initial_popup_status(
+            state.readiness().is_ready(),
+            state.active_model_config().is_some(),
+            engine_ready,
+            over_llm_limit,
+        ),
         input_preview: preview,
         read_only_target: read_only,
         model_name,
         ..PopupState::default()
     };
 
-    let over_llm_limit = captured.text.expose().chars().count() > LLM_MAX_INPUT_CHARS;
     if over_llm_limit {
-        view.status = PopupStatus::Done;
         view.status_text =
             format!("Select up to {LLM_MAX_INPUT_CHARS} characters for AI suggestions");
     }
@@ -417,7 +521,9 @@ pub async fn handle_hotkey_pressed(state: Arc<AppState>, popup_weak: Weak<PopupW
         text: captured.text.clone(),
         instruction: None,
         primary_only: state.readiness().is_cloud(),
-        skip_language_gate: state.readiness().is_cloud(),
+        // The language gate applies to every engine: cloud models must
+        // not receive non-English text (Hinglish, Devanagari, ...).
+        skip_language_gate: false,
     };
 
     if !state.popup_generation_is_current(generation) {
@@ -447,7 +553,14 @@ pub async fn handle_hotkey_pressed(state: Arc<AppState>, popup_weak: Weak<PopupW
     );
 
     if !AUTO_FIX_ON_OPEN || over_llm_limit {
+        // No assist will run in this branch, so a load failure is not
+        // surfaced; only leave the loading state if it was shown.
         let _ = load_task.await;
+        if state.popup_generation_is_current(generation) && view.status == PopupStatus::LoadingModel
+        {
+            view.status = PopupStatus::Working;
+            push_popup_state(&popup_weak, &view);
+        }
         return;
     }
 
@@ -460,9 +573,21 @@ pub async fn handle_hotkey_pressed(state: Arc<AppState>, popup_weak: Weak<PopupW
         tracing::warn!(error = %err, "model load failed during hotkey");
         view.status = PopupStatus::Error;
         view.error_message = err.to_string();
+        view.error_retryable = true;
+        view.error_show_setup = true;
         view.sync_more_button(over_llm_limit);
         push_popup_state(&popup_weak, &view);
         return;
+    }
+    if view.status == PopupStatus::LoadingModel {
+        // Load finished: leave the loading-model state for the stream.
+        view.status = PopupStatus::Working;
+        if let Ok(mut guard) = state.popup_session.lock()
+            && let Some(session) = guard.as_mut()
+        {
+            session.view = view.clone();
+        }
+        push_popup_state(&popup_weak, &view);
     }
 
     let (tx, rx) = mpsc::channel::<AssistEvent>(64);
@@ -508,6 +633,17 @@ pub async fn handle_cancel_assist(state: Arc<AppState>, popup_weak: Weak<PopupWi
                 PopupStatus::Working | PopupStatus::LoadingModel
             ) {
                 session.view.status = PopupStatus::Done;
+                // Visible feedback instead of a silent flip to Done:
+                // the user typed, which cancelled the stream.
+                session.view.status_text = CANCELLED_STATUS_TEXT.to_string();
+                // Drop partial streamed text so it is neither shown as a
+                // finished result nor applicable.
+                for card in &mut session.view.cards {
+                    if card.status == CardStatus::Streaming {
+                        card.text.clear();
+                        card.status = CardStatus::Empty;
+                    }
+                }
             }
             let over_llm_limit =
                 session.captured.text.expose().chars().count() > LLM_MAX_INPUT_CHARS;
@@ -653,8 +789,8 @@ async fn start_followup_assist(
         session.view.cards.clear();
         session.view.status_text.clear();
         session.view.error_message.clear();
-        session.view.instruction_enabled = true;
-        session.view.improve_prompt_enabled = true;
+        session.view.error_retryable = false;
+        session.view.error_show_setup = false;
         session.view.sync_more_button(false);
 
         (request, session.view.clone())
@@ -857,10 +993,15 @@ async fn stream_assist_events(
             }
             AssistEvent::Error(msg) => {
                 if !state.readiness().is_ready() {
+                    // No-model state already offers a "Set up" affordance.
                     v.status = PopupStatus::NoModel;
+                    v.error_retryable = false;
+                    v.error_show_setup = false;
                 } else {
                     v.status = PopupStatus::Error;
                     v.error_message = msg;
+                    v.error_retryable = true;
+                    v.error_show_setup = true;
                 }
             }
         }
@@ -876,15 +1017,20 @@ async fn stream_assist_events(
 }
 
 /// Replaces the target text when the user clicks Use/Copy on a suggestion card.
+///
+/// Feedback stays in the popup: the main window hides to the tray on close,
+/// so failures and "Copied" confirmations are never toasted there. The
+/// popup is only hidden after a successful replace.
 pub async fn handle_use_suggestion(
     state: Arc<AppState>,
-    main_weak: Weak<MainWindow>,
+    // Retained for dispatch compatibility; popup feedback no longer
+    // depends on the (possibly tray-hidden) main window.
+    _main_weak: Weak<crate::MainWindow>,
     popup_weak: Weak<PopupWindow>,
     use_quick_fix: bool,
     index: usize,
 ) {
     cancel_active_request(&state);
-    hide_popup(&popup_weak);
 
     let (target, original, anchor, replacement) = {
         let guard = match state.popup_session.lock() {
@@ -894,6 +1040,17 @@ pub async fn handle_use_suggestion(
         let Some(session) = guard.as_ref() else {
             return;
         };
+        // Defence in depth behind the Slint gate: never apply a card
+        // that is still streaming, retrying, or empty.
+        if !use_quick_fix
+            && session
+                .view
+                .cards
+                .get(index)
+                .is_some_and(|card| !card_is_usable(card))
+        {
+            return;
+        }
         let text = if use_quick_fix {
             session.quick_fix.clone()
         } else {
@@ -919,8 +1076,13 @@ pub async fn handle_use_suggestion(
     let replacement_for_bridge = replacement.clone();
     let res =
         tokio::task::spawn_blocking(move || bridge.replace(&target, &replacement_for_bridge)).await;
+    let anchor_point = anchor.map(|r| Point {
+        x: r.x,
+        y: r.y.saturating_add(r.height),
+    });
     match res {
         Ok(Ok(ReplaceOutcome::Replaced)) => {
+            hide_popup(&popup_weak);
             pill::post_status(handcraft_core::autofix::AutoStatus::Fixed { words }, anchor);
             let history = Arc::clone(&state.history);
             let st_clean = Arc::clone(&state);
@@ -943,14 +1105,30 @@ pub async fn handle_use_suggestion(
             });
         }
         Ok(Ok(ReplaceOutcome::CopiedToClipboard { .. })) => {
-            show_toast(&main_weak, "Copied to clipboard", ToastKind::Info);
+            // Keep the popup open with an in-popup confirmation.
+            if let Ok(mut guard) = state.popup_session.lock()
+                && let Some(session) = guard.as_mut()
+            {
+                session.view.status = PopupStatus::Done;
+                session.view.status_text = "Copied to clipboard".to_string();
+                let view = session.view.clone();
+                drop(guard);
+                push_popup_state(&popup_weak, &view);
+            }
         }
         Ok(Err(err)) => {
             tracing::warn!(error = %err, "replace failed");
-            show_toast(&main_weak, err.to_string(), ToastKind::Error);
+            show_error_popup(&popup_weak, &err.to_string(), anchor_point, true, false);
         }
         Err(err) => {
             tracing::error!(error = %err, "replace task panicked");
+            show_error_popup(
+                &popup_weak,
+                "Applying the suggestion failed unexpectedly.",
+                anchor_point,
+                true,
+                false,
+            );
         }
     }
 }
@@ -985,20 +1163,43 @@ fn hide_popup(popup_weak: &Weak<PopupWindow>) {
     });
 }
 
-fn show_error_popup(popup_weak: &Weak<PopupWindow>, msg: &str) {
+/// Best-effort caret anchor for capture failures, where no capture
+/// succeeded and therefore no anchor is known. `focus_rect` reports the
+/// focused control's rectangle without reading its text; `(200, 200)`
+/// is only the last resort when even that fails.
+async fn caret_anchor_fallback(state: &AppState) -> Option<Point> {
+    let bridge = Arc::clone(&state.bridge);
+    match tokio::task::spawn_blocking(move || bridge.focus_rect()).await {
+        Ok(Some(rect)) => Some(Point {
+            x: rect.x,
+            y: rect.y.saturating_add(rect.height),
+        }),
+        _ => None,
+    }
+}
+
+fn show_error_popup(
+    popup_weak: &Weak<PopupWindow>,
+    msg: &str,
+    anchor: Option<Point>,
+    retryable: bool,
+    show_setup: bool,
+) {
     let view = PopupState {
         status: PopupStatus::Error,
         error_message: msg.to_string(),
+        error_retryable: retryable,
+        error_show_setup: show_setup,
         ..PopupState::default()
     };
-    let anchor = Point { x: 200, y: 200 };
+    let anchor = anchor.unwrap_or(Point { x: 200, y: 200 });
     let pos = place_popup(
         anchor,
         physical_popup_size(
             popup_weak,
             Size {
                 width: 440,
-                height: 220,
+                height: 260,
             },
         ),
         work_area_for_point(anchor),
@@ -1252,5 +1453,89 @@ mod tests {
             "hello world test"
         );
         assert_eq!(single_line_preview("abcdef", 4), "abcd…");
+    }
+
+    #[test]
+    fn only_finished_cards_are_usable() {
+        let ready = PopupCard {
+            text: "fixed".to_string(),
+            status: CardStatus::Ready,
+        };
+        let truncated = PopupCard {
+            text: "cut off".to_string(),
+            status: CardStatus::Truncated,
+        };
+        let streaming = PopupCard {
+            text: "partial".to_string(),
+            status: CardStatus::Streaming,
+        };
+        let retrying = PopupCard {
+            text: "partial".to_string(),
+            status: CardStatus::Retrying,
+        };
+        let empty_ready = PopupCard {
+            text: "  ".to_string(),
+            status: CardStatus::Ready,
+        };
+        assert!(card_is_usable(&ready));
+        assert!(card_is_usable(&truncated));
+        assert!(!card_is_usable(&streaming));
+        assert!(!card_is_usable(&retrying));
+        assert!(!card_is_usable(&empty_ready));
+    }
+
+    #[test]
+    fn initial_status_shows_loading_model_on_cold_start_only() {
+        assert_eq!(
+            initial_popup_status(true, true, false, false),
+            PopupStatus::LoadingModel
+        );
+        assert_eq!(
+            initial_popup_status(true, true, true, false),
+            PopupStatus::Working
+        );
+        // Cloud readiness has no local model to load.
+        assert_eq!(
+            initial_popup_status(true, false, false, false),
+            PopupStatus::Working
+        );
+        assert_eq!(
+            initial_popup_status(false, true, false, false),
+            PopupStatus::NoModel
+        );
+        assert_eq!(
+            initial_popup_status(true, true, false, true),
+            PopupStatus::Done
+        );
+    }
+
+    #[test]
+    fn blocklist_refusal_covers_never_list_only() {
+        let rules = AppRules::default();
+        for name in [
+            "Alacritty.exe",
+            "wezterm-gui.exe",
+            "mintty.exe",
+            "WindowsTerminal.exe",
+            "1password.exe",
+            "handcraft.exe",
+        ] {
+            assert!(
+                popup_blocklist_refusal(&rules, name).is_some(),
+                "{name} must be refused"
+            );
+        }
+        assert!(popup_blocklist_refusal(&rules, "notepad.exe").is_none());
+        // User-paused apps are an auto-mode concern, not a popup refusal.
+        let paused = AppRules {
+            blocked: vec!["code.exe".to_string()],
+            ..AppRules::default()
+        };
+        assert!(popup_blocklist_refusal(&paused, "code.exe").is_none());
+    }
+
+    #[test]
+    fn cancelled_status_text_is_visible_guidance() {
+        assert_eq!(CANCELLED_STATUS_TEXT, "Cancelled — press Enter to generate");
     }
 }

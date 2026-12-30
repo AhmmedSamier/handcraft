@@ -66,8 +66,11 @@ export component PopupWindow inherits Window {
     always-on-top: true;
     no-frame: true;
     width: 440px;
-    preferred-height: 340px;
-    max-height: 420px;
+    // Size to content within bounds: no preferred-height, so the window
+    // grows with header / quick-fix / instruction / cards / footer
+    // instead of clipping them; beyond max-height the card list scrolls.
+    min-height: 320px;
+    max-height: 720px;
     background: transparent;
     default-font-family: Palette.font-ui;
     default-font-size: Type.body;
@@ -82,8 +85,8 @@ export component PopupWindow inherits Window {
     in property <[PopupSuggestion]> suggestions: [];
 
     in-out property <string> instruction-text: "";
-    in property <bool> instruction-enabled: true;
-    in property <bool> improve-prompt-enabled: true;
+    in property <bool> error-retryable: false;
+    in property <bool> error-show-setup: false;
     in property <bool> show-more-button: false;
     in property <bool> more-enabled: false;
     in property <int> suggestion-count: 0;
@@ -98,6 +101,7 @@ export component PopupWindow inherits Window {
     in property <bool> window-active: true;
 
     callback close-requested();
+    callback retry-requested();
     callback drag-moved(length, length);
     callback use-quick-fix();
     callback use-suggestion(int);
@@ -183,6 +187,7 @@ export component PopupWindow inherits Window {
 
                 // Error state
                 if root.popup-state == "error": Rectangle {
+                    vertical-stretch: 0;
                     background: Palette.danger-bg;
                     border-color: Palette.danger;
                     border-width: 1px;
@@ -200,7 +205,24 @@ export component PopupWindow inherits Window {
                         }
 
                         HorizontalLayout {
+                            spacing: Space.s8;
                             alignment: end;
+                            if root.error-show-setup: PopupActionButton {
+                                label: "Set up";
+                                kind: "secondary";
+                                accessible-name: "Set up a model or connect an API";
+                                clicked => {
+                                    root.open-models-clicked();
+                                }
+                            }
+                            if root.error-retryable: PopupActionButton {
+                                label: "Retry";
+                                kind: "primary";
+                                accessible-name: "Retry";
+                                clicked => {
+                                    root.retry-requested();
+                                }
+                            }
                             PopupActionButton {
                                 label: "Close";
                                 kind: "secondary";
@@ -234,6 +256,7 @@ export component PopupWindow inherits Window {
 
                 // Quick-fix card
                 if root.has-quick-fix && root.popup-state != "error" && root.popup-state != "not-english": Rectangle {
+                    vertical-stretch: 0;
                     background: Palette.stone-800;
                     border-color: Palette.stone-700;
                     border-width: 1px;
@@ -275,8 +298,9 @@ export component PopupWindow inherits Window {
 
                 // Instruction box
                 if root.popup-state != "error": Rectangle {
+                    vertical-stretch: 0;
                     height: 32px;
-                    background: root.instruction-enabled ? Palette.stone-950 : Palette.stone-800;
+                    background: Palette.stone-950;
                     border-color: Palette.stone-700;
                     border-width: 1px;
                     border-radius: Palette.r-sm;
@@ -288,30 +312,20 @@ export component PopupWindow inherits Window {
 
                         TextInput {
                             text <=> root.instruction-text;
-                            enabled: root.instruction-enabled;
-                            color: root.instruction-enabled ? Palette.ink-1 : Palette.stone-500;
+                            color: Palette.ink-1;
                             font-size: Type.body;
                             vertical-alignment: center;
                             horizontal-stretch: 1;
                             accessible-role: text-input;
-                            accessible-label: root.instruction-enabled ? "Rewrite instruction" : "Rewrite instruction, coming soon";
+                            accessible-label: "Rewrite instruction";
 
                             edited => {
                                 root.instruction-edited(self.text);
                             }
 
                             accepted => {
-                                if (root.instruction-enabled) {
-                                    root.submit-instruction(self.text);
-                                }
+                                root.submit-instruction(self.text);
                             }
-                        }
-
-                        if !root.instruction-enabled: Text {
-                            text: "Coming soon";
-                            font-size: Type.caption;
-                            color: Palette.stone-500;
-                            vertical-alignment: center;
                         }
                     }
 
@@ -319,7 +333,7 @@ export component PopupWindow inherits Window {
                         x: Space.s8;
                         width: parent.width - Space.s16;
                         height: parent.height;
-                        text: root.instruction-enabled ? "Or type an instruction… (Enter)" : "Type an instruction…";
+                        text: "Or type an instruction… (Enter)";
                         font-size: Type.body;
                         color: Palette.stone-500;
                         vertical-alignment: center;
@@ -329,6 +343,7 @@ export component PopupWindow inherits Window {
 
                 // Loading-model indicator
                 if root.popup-state == "working": Rectangle {
+                    vertical-stretch: 0;
                     background: Palette.stone-800;
                     border-color: Palette.stone-700;
                     border-width: 1px;
@@ -348,6 +363,7 @@ export component PopupWindow inherits Window {
                 }
 
                 if root.popup-state == "loading-model": Rectangle {
+                    vertical-stretch: 0;
                     background: Palette.stone-800;
                     border-color: Palette.stone-700;
                     border-width: 1px;
@@ -365,6 +381,7 @@ export component PopupWindow inherits Window {
 
                 // No-model state
                 if root.popup-state == "no-model": Rectangle {
+                    vertical-stretch: 0;
                     background: Palette.stone-800;
                     border-color: Palette.stone-700;
                     border-width: 1px;
@@ -404,6 +421,9 @@ export component PopupWindow inherits Window {
                         spacing: Space.s8;
 
                         for card[idx] in root.suggestions: Rectangle {
+                            // Dim cards still streaming so partial text is
+                            // visibly not finished (and not usable).
+                            opacity: card.status == "streaming" ? 0.6 : 1.0;
                             background: Palette.stone-800;
                             border-color: Palette.stone-700;
                             border-width: 1px;
@@ -427,6 +447,13 @@ export component PopupWindow inherits Window {
                                             vertical-alignment: center;
                                         }
 
+                                        if card.status == "streaming": Text {
+                                            text: "Generating…";
+                                            font-size: Type.caption;
+                                            color: Palette.signal;
+                                            vertical-alignment: center;
+                                        }
+
                                         if card.status == "retrying": Text {
                                             text: "Retrying…";
                                             font-size: Type.caption;
@@ -445,7 +472,12 @@ export component PopupWindow inherits Window {
                                     PopupActionButton {
                                         label: root.read-only-target ? "Copy" : "Use";
                                         kind: idx == 0 ? "primary" : "secondary";
-                                        button-enabled: card.text != "" && card.status != "retrying";
+                                        // Only finished cards may be applied:
+                                        // "ready", or "truncated" (labelled
+                                        // "Cut off" above as an explicit
+                                        // warning). Streaming/retrying/empty
+                                        // cards hold partial text.
+                                        button-enabled: card.text != "" && (card.status == "ready" || card.status == "truncated");
                                         accessible-name: (root.read-only-target ? "Copy suggestion " : "Use suggestion ") + (idx + 1);
                                         clicked => {
                                             root.use-suggestion(idx);
@@ -464,10 +496,9 @@ export component PopupWindow inherits Window {
                     }
                 }
 
-                // Absorb extra vertical space so header, cards, and footer stay compact
-                Rectangle {
-                    vertical-stretch: 1;
-                }
+                // The card Flickable above is the only flexible element,
+                // so header, instruction box and footer are never squeezed
+                // or clipped when content grows.
 
                 // Footer: More, Improve prompt, model name, status
                 if root.popup-state != "error": HorizontalLayout {
@@ -489,10 +520,9 @@ export component PopupWindow inherits Window {
                         }
 
                         PopupActionButton {
-                            label: root.improve-prompt-enabled ? "Improve prompt" : "Improve prompt (Coming soon)";
+                            label: "Improve prompt";
                             kind: "secondary";
-                            button-enabled: root.improve-prompt-enabled;
-                            accessible-name: root.improve-prompt-enabled ? "Improve prompt" : "Improve prompt, coming soon";
+                            accessible-name: "Improve prompt";
                             clicked => {
                                 root.improve-prompt-clicked();
                             }

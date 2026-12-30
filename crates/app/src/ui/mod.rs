@@ -961,6 +961,14 @@ fn wire_callbacks(
         });
     }
     {
+        // Retry re-runs the hotkey flow: re-capture, reload if needed,
+        // and start a fresh assist request.
+        let rt = Rc::clone(rt);
+        popup.on_retry_requested(move || {
+            rt.send(AppCommand::HotkeyPressed);
+        });
+    }
+    {
         let weak = popup.as_weak();
         popup.on_drag_moved(move |dx, dy| {
             if let Some(p) = weak.upgrade() {

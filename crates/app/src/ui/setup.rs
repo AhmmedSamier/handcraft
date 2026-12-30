@@ -93,7 +93,9 @@ pub async fn handle_try_setup_fix(state: Arc<AppState>, main_weak: Weak<MainWind
             text: UserText::new(text.clone()),
             instruction: None,
             primary_only: true,
-            skip_language_gate: true,
+            // The language gate applies here too: the setup "Try it"
+            // sample must not bypass the non-English safety gate.
+            skip_language_gate: false,
         },
         tx,
     );
