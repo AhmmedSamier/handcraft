@@ -1001,9 +1001,31 @@ impl AutoFixController {
         let bridge = Arc::clone(&self.deps.bridge);
         let snapshot = snapshot.clone();
         let start = span.start_utf16 + prefix_utf16;
-        let end = start + orig_mid.encode_utf16().count() + tail.encode_utf16().count();
-        let expected = format!("{orig_mid}{tail}");
-        let replacement = format!("{fixed_mid}{tail}");
+        let (end, expected, replacement) = if tail.is_empty() {
+            // Only the differing middle changes; the common suffix stays put.
+            (
+                start + orig_mid.encode_utf16().count(),
+                orig_mid.clone(),
+                fixed_mid.clone(),
+            )
+        } else {
+            // The common suffix sits between `orig_mid` and `tail` inside the
+            // sentence, so a range of `orig_mid + tail` would skip it (and land
+            // inside it). Include the suffix, unchanged, so the range ends at
+            // the caret and the paste lands back where the caret was.
+            let span_utf16_len = span.text.encode_utf16().count();
+            let suffix = slice_utf16(
+                &span.text,
+                prefix_utf16 + orig_mid.encode_utf16().count(),
+                span_utf16_len,
+            )
+            .unwrap_or_default();
+            (
+                span.end_utf16 + tail.encode_utf16().count(),
+                format!("{orig_mid}{suffix}{tail}"),
+                format!("{fixed_mid}{suffix}{tail}"),
+            )
+        };
         self.lock().field_view.invalidate();
         tokio::task::spawn_blocking(move || {
             bridge.replace_range(&snapshot, start, end, &expected, &replacement)
@@ -1158,6 +1180,8 @@ mod tests {
         process: String,
         error: Option<BridgeError>,
         replaced: Mutex<Vec<(String, String)>>,
+        replaced_ranges: Mutex<Vec<(usize, usize, String, String)>>,
+        scope: SnapshotScope,
         snapshots: AtomicUsize,
         change_after_first: bool,
     }
@@ -1169,6 +1193,8 @@ mod tests {
                 process: "notepad.exe".to_string(),
                 error: None,
                 replaced: Mutex::new(Vec::new()),
+                replaced_ranges: Mutex::new(Vec::new()),
+                scope: SnapshotScope::Document,
                 snapshots: AtomicUsize::new(0),
                 change_after_first: false,
             })
@@ -1207,7 +1233,7 @@ mod tests {
                     selected_all: false,
                 },
                 process_name: self.process.clone(),
-                scope: SnapshotScope::Document,
+                scope: self.scope,
                 paragraph: UserText::new(text),
                 caret_utf16: caret,
                 anchor: None,
@@ -1218,8 +1244,8 @@ mod tests {
         fn replace_range(
             &self,
             _s: &FieldSnapshot,
-            _a: usize,
-            _b: usize,
+            a: usize,
+            b: usize,
             expected: &str,
             replacement: &str,
         ) -> Result<ReplaceOutcome, BridgeError> {
@@ -1227,6 +1253,12 @@ mod tests {
                 .lock()
                 .expect("lock")
                 .push((expected.to_string(), replacement.to_string()));
+            self.replaced_ranges.lock().expect("lock").push((
+                a,
+                b,
+                expected.to_string(),
+                replacement.to_string(),
+            ));
             Ok(ReplaceOutcome::Replaced)
         }
     }
@@ -1386,6 +1418,59 @@ mod tests {
         assert_eq!(
             r.assist.primary_only_seen.lock().expect("l").as_slice(),
             [true]
+        );
+    }
+
+    #[tokio::test]
+    async fn paragraph_scope_replace_includes_common_suffix_and_tail() {
+        // Trailing spaces put the caret past the sentence end (non-empty tail)
+        // and " yesterday." is a non-empty common suffix between the differing
+        // middle and the tail. The range must cover middle + suffix + tail.
+        let mut bridge = StubBridge::new("i recieved your mesage yesterday.  ");
+        Arc::get_mut(&mut bridge).expect("unique").scope = SnapshotScope::Paragraph;
+        let r = rig(
+            bridge,
+            StubAssist::new(Script::Ready("I received your message yesterday.")),
+            local(),
+            Prefs::default(),
+        );
+        r.controller.on_pause().await;
+        assert_eq!(
+            r.bridge.replaced_ranges.lock().expect("l").as_slice(),
+            [(
+                0,
+                35,
+                "i recieved your mesage yesterday.  ".to_string(),
+                "I received your message yesterday.  ".to_string(),
+            )]
+        );
+        assert_eq!(
+            r.statuses.lock().expect("l").last(),
+            Some(&AutoStatus::Fixed { words: 3 })
+        );
+    }
+
+    #[tokio::test]
+    async fn paragraph_scope_replace_without_tail_stays_mid_only() {
+        // Caret exactly at the sentence end: no tail to take along, so the
+        // common suffix stays outside the replaced range.
+        let mut bridge = StubBridge::new("i recieved your mesage yesterday.");
+        Arc::get_mut(&mut bridge).expect("unique").scope = SnapshotScope::Paragraph;
+        let r = rig(
+            bridge,
+            StubAssist::new(Script::Ready("I received your message yesterday.")),
+            local(),
+            Prefs::default(),
+        );
+        r.controller.on_pause().await;
+        assert_eq!(
+            r.bridge.replaced_ranges.lock().expect("l").as_slice(),
+            [(
+                0,
+                22,
+                "i recieved your mesage".to_string(),
+                "I received your message".to_string(),
+            )]
         );
     }
 
