@@ -27,7 +27,7 @@ pub fn canonical(
     action: Action,
     instruction: Option<&str>,
     text: &str,
-    model_sha256: &str,
+    model_id: &str,
     template_version: u32,
 ) -> Vec<u8> {
     let action_str = action.as_str();
@@ -45,7 +45,7 @@ pub fn canonical(
         + 4
         + norm_text.len()
         + 4
-        + model_sha256.len()
+        + model_id.len()
         + 4;
     let mut buf = Vec::with_capacity(capacity);
 
@@ -53,7 +53,7 @@ pub fn canonical(
     push_len_prefixed(&mut buf, action_str.as_bytes());
     push_len_prefixed(&mut buf, norm_instr.as_bytes());
     push_len_prefixed(&mut buf, norm_text.as_bytes());
-    push_len_prefixed(&mut buf, model_sha256.as_bytes());
+    push_len_prefixed(&mut buf, model_id.as_bytes());
     buf.extend_from_slice(&template_version.to_le_bytes());
 
     buf
@@ -65,10 +65,10 @@ pub fn lookup_hash(
     action: Action,
     instruction: Option<&str>,
     text: &str,
-    model_sha256: &str,
+    model_id: &str,
     template_version: u32,
 ) -> [u8; 32] {
-    let msg = canonical(action, instruction, text, model_sha256, template_version);
+    let msg = canonical(action, instruction, text, model_id, template_version);
 
     // RFC 2104: keys shorter than the 64-byte SHA-256 block size are zero-padded on the right.
     // Using a 64-byte array with `KeyInit::new` avoids fallible slice conversion.

@@ -256,15 +256,6 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let setup_win = match SetupWindow::new() {
-        Ok(win) => win,
-        Err(err) => {
-            tracing::error!(error = %err, "failed to create setup window");
-            eprintln!("failed to create setup window: {err}");
-            return ExitCode::FAILURE;
-        }
-    };
-
     let state_for_ui = std::sync::Arc::clone(&state);
     let weak_for_rt = window.as_weak();
     let weak_popup_for_rt = popup.as_weak();
@@ -297,7 +288,6 @@ fn main() -> ExitCode {
         pill: pill_win,
         stitch: stitch_win,
         underline: underline_win,
-        setup: setup_win,
     };
     if let Err(err) = ui::run_gui(
         state_for_ui,

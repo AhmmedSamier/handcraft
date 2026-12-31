@@ -52,12 +52,17 @@ export component PillWindow inherits Window {
     callback secondary-action-clicked();
     callback body-clicked();
     callback hover-changed(bool);
+    callback pressed-changed(bool);
     callback drag-moved(length, length);
     callback drag-ended();
 
     property <bool> compact: root.mode == "idle" && !body.has-hover;
     property <int> tick: 0;
     property <bool> dragging: false;
+    // Set on any pointer move while pressed and cleared only on the next
+    // pointer-down, so a drag never looks like a click even if `clicked`
+    // fires after pointer-event(up) has already reset `dragging`.
+    property <bool> was-dragged: false;
 
     Timer {
         running: (root.mode == "typing" || root.mode == "working") && !root.reduced-motion;
@@ -80,7 +85,16 @@ export component PillWindow inherits Window {
         opacity: root.dimmed ? 0.35 : 1.0;
         clip: true;
         accessible-role: AccessibleRole.button;
-        accessible-label: root.label != "" ? root.label : "Handcraft";
+        // Include the auto state and the engine, not just "Handcraft":
+        // at rest the hover label carries "Auto on · Local/API".
+        accessible-label: root.mode == "autooff"
+            ? "Handcraft pill. Auto off. Click to turn on auto mode."
+            : "Handcraft pill. " + (root.mode == "idle" ? root.hover-label
+                : root.label != "" ? root.label : "Handcraft")
+                + (root.cloud ? " Cloud engine." : " Local engine.");
+        accessible-description: root.cloud
+            ? "Cloud engine: text is sent to your API provider"
+            : "Local engine: text stays on this PC";
 
         animate width, height {
             duration: root.reduced-motion ? 0ms : Motion.settle;
@@ -88,6 +102,19 @@ export component PillWindow inherits Window {
         }
         animate background, border-width { duration: Motion.content; }
         animate opacity { duration: 200ms; }
+
+        // Keyboard activation when the pill window itself has focus (the
+        // overlay is no-activate, so this only fires after the user has
+        // explicitly focused the pill window).
+        pill-scope := FocusScope {
+            key-pressed(event) => {
+                if event.text == Key.Return || event.text == " " {
+                    root.body-clicked();
+                    return accept;
+                }
+                return reject;
+            }
+        }
 
         // Edge light: brighter at the top-left, fading out.
         Rectangle {
@@ -101,13 +128,29 @@ export component PillWindow inherits Window {
 
         // Resting state: a thin thread of dots in the accent colour.
         if root.compact: StitchDots {
-            x: (parent.width - self.width) / 2;
+            x: (parent.width - self.width) / 2 - (root.cloud ? 5px : 0px);
             y: (parent.height - self.height) / 2;
             count: 6;
             lit: root.needs-setup ? 2 : 6;
             dot: 3px;
             gap: 3px;
             opacity: root.needs-setup ? 0.9 : 0.55;
+        }
+
+        // Persistent rest-state cloud marker: an amber ring on the right
+        // end of the thread, so cloud vs local is distinguishable without
+        // hovering (the expanded-layout ring below is gated by !compact).
+        if root.compact && root.cloud: Rectangle {
+            x: parent.width - 9px;
+            y: (parent.height - self.height) / 2;
+            width: 6px;
+            height: 6px;
+            border-radius: 3px;
+            background: transparent;
+            border-width: 1px;
+            border-color: Palette.warn;
+            accessible-role: AccessibleRole.text;
+            accessible-label: "Cloud engine: text is sent to your API provider";
         }
 
         // Typing mode: 5 tiny wave bars.
@@ -128,9 +171,9 @@ export component PillWindow inherits Window {
             reduced-motion: root.reduced-motion;
         }
 
-        // Auto-off chip: "Auto ○".
+        // Auto-off chip: says plainly that clicking re-enables auto mode.
         if root.mode == "autooff": Text {
-            text: "Auto ○";
+            text: "Auto off · click to turn on";
             color: Palette.ink-glass-1;
             font-size: 11px;
             font-weight: 600;
@@ -232,8 +275,8 @@ export component PillWindow inherits Window {
                 y: (parent.height - self.height) / 2;
                 border-radius: 3px;
                 background: transparent;
-                border-width: 1px;
-                border-color: Accent.a;
+                border-width: 1.5px;
+                border-color: Palette.warn;
                 accessible-role: AccessibleRole.text;
                 accessible-label: "Cloud engine: text is sent to your API provider";
             }
@@ -243,10 +286,19 @@ export component PillWindow inherits Window {
                 height: parent.height - 8px;
                 y: 4px;
                 border-radius: self.height / 2;
-                background: action-touch.has-hover ? Accent.a.with-alpha(0.28) : Accent.a.with-alpha(0.16);
+                background: action-touch.has-hover || action-scope.has-focus ? Accent.a.with-alpha(0.28) : Accent.a.with-alpha(0.16);
                 animate background { duration: Motion.micro; }
                 accessible-role: AccessibleRole.button;
                 accessible-label: root.action-label;
+                action-scope := FocusScope {
+                    key-pressed(event) => {
+                        if event.text == Key.Return || event.text == " " {
+                            root.action-clicked();
+                            return accept;
+                        }
+                        return reject;
+                    }
+                }
                 action-text := Text {
                     text: root.action-label;
                     color: Palette.ink-glass-1;
@@ -266,10 +318,19 @@ export component PillWindow inherits Window {
                 height: parent.height - 8px;
                 y: 4px;
                 border-radius: self.height / 2;
-                background: sec-action-touch.has-hover ? Accent.b.with-alpha(0.28) : Accent.b.with-alpha(0.16);
+                background: sec-action-touch.has-hover || sec-action-scope.has-focus ? Accent.b.with-alpha(0.28) : Accent.b.with-alpha(0.16);
                 animate background { duration: Motion.micro; }
                 accessible-role: AccessibleRole.button;
                 accessible-label: root.secondary-action-label;
+                sec-action-scope := FocusScope {
+                    key-pressed(event) => {
+                        if event.text == Key.Return || event.text == " " {
+                            root.secondary-action-clicked();
+                            return accept;
+                        }
+                        return reject;
+                    }
+                }
                 sec-action-text := Text {
                     text: root.secondary-action-label;
                     color: Palette.ink-glass-1;
@@ -291,9 +352,13 @@ export component PillWindow inherits Window {
         width: root.pill-w;
         height: root.pill-h;
         mouse-cursor: MouseCursor.default;
+        changed pressed => {
+            root.pressed-changed(self.pressed);
+        }
         pointer-event(e) => {
             if e.kind == PointerEventKind.down {
                 root.dragging = false;
+                root.was-dragged = false;
             }
             if e.kind == PointerEventKind.up && root.dragging {
                 root.dragging = false;
@@ -303,13 +368,18 @@ export component PillWindow inherits Window {
         moved => {
             if self.pressed {
                 root.dragging = true;
+                root.was-dragged = true;
                 root.drag-moved(self.mouse-x - self.pressed-x, self.mouse-y - self.pressed-y);
             }
         }
         clicked => {
-            if !root.dragging {
+            // `dragging` may already have been reset by pointer-event(up);
+            // `was-dragged` survives until the next pointer-down, so a drag
+            // never opens the main window.
+            if !root.was-dragged {
                 root.body-clicked();
             }
+            root.was-dragged = false;
         }
     }
 }

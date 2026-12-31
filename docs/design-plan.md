@@ -388,7 +388,7 @@ Settings surface (kept tiny): Auto mode on/off; Engine Local/API; "Use auto mode
 | D1 | Rest state is a 36x4 thread, pill only on hover/work | Wispr/Superwhisper users complain about always-visible widgets; Grammarly's badge is its most disliked element |
 | D2 | Stitch dots are `Rectangle`s driven by a progress value, not a dashed `Path` | Slint paths have no dash pattern |
 | D3 | Springs approximated with cubic-bezier overshoot | Slint has no spring primitive; property animations already restart from the current value, so interruption is free |
-| D4 | `GetLastInputInfo` polling instead of a keyboard hook | A hook sees every key; polling sees only "time since last input", which fits the privacy promise |
+| D4 | `GetLastInputInfo` polling instead of a keyboard hook | A hook sees every key; polling sees only "time since last input", which fits the privacy promise | *(Superseded in part by D22, 2026-12-31)* |
 | D5 | Replacement through select + paste + clipboard restore | Native Ctrl+Z undoes a paste; `SetValue` does not |
 | D6 | Plain blur-behind on Windows 10, never acrylic | Documented drag lag on acrylic |
 | D7 | Sound via `PlaySoundW` from synthesized buffers | No new crate, no licence entry, ~14 KB |
@@ -406,6 +406,17 @@ Settings surface (kept tiny): Auto mode on/off; Engine Local/API; "Use auto mode
 | D19 | Pill size is set by the app per state, and a shrink waits 300 ms | The window must be big enough for the morph; sizing it once per state avoids a large transparent window that would eat clicks |
 | D20 | Linux and macOS release jobs are optional and cannot block the Windows release | Windows is the only supported platform for this release |
 | D21 | Release workflow publishes as a draft, uploads every asset, then un-drafts | A release is never visible half-uploaded |
+| D22 | Always-on `WH_KEYBOARD_LL` hook for keyboard-idle timing (amends D4 and §9.8) | Accepted 2026-12-31; see the dated amendment below. The hook reads only a tick count and an injected flag, never key identity or content, and keyboard-only idle timing cannot be derived from `GetLastInputInfo` (any input, including mouse) without changing pause-detection semantics. |
+
+### Amendment — 2026-12-31: the keyboard-idle hook is accepted (D22)
+
+D4 rejected a keyboard hook for privacy, and §9.8 specified `GetLastInputInfo` polling for typing-pause detection. The shipped implementation instead installs a system-wide `WH_KEYBOARD_LL` hook unconditionally (`crates/os/src/windows/activity.rs`, started from `crates/os/src/windows/bridge.rs`). This amendment records that as an accepted, deliberate decision — the hook is not to be removed or re-litigated on the basis of D4 alone — and states the bounds that make it acceptable.
+
+- **Why the hook exists.** Auto mode needs *keyboard* idle time: how long since the last physical key press, so it can distinguish "the person stopped typing" from "the person moved the mouse". That timing drives pause detection and auto-mode pause/resume. `GetLastInputInfo` reports time since *any* input (keyboard or mouse), so it cannot express that distinction.
+- **What it reads.** The hook procedure handles only `WM_KEYDOWN`/`WM_SYSKEYDOWN`, reads `kb.flags` solely to skip injected events (`LLKHF_INJECTED`), and stores only `GetTickCount64()` in an atomic. It never reads `vkCode` or `scanCode`, never inspects key identity or text, and forwards every event with `CallNextHookEx`.
+- **Privacy analysis.** Nothing is observed beyond a timestamp: no key identity, no content, and no data leaves the process — the tick count is read locally by `keyboard_idle_millis()` (falling back to `idle_millis()` when the hook is inactive). The remaining exposure is residency, not observation: a low-level hook is a resident, system-wide interception point, so antivirus/EDR products may flag, restrict, or report it even though this implementation reads no key data. That is a trust/friction risk to watch, not a data leak.
+- **Why `GetLastInputInfo` polling was not adopted now.** Switching the source would change pause-detection semantics: mouse-only movement would reset the idle clock and delay (or suppress) fixes that keyboard-idle timing currently triggers, and the §9.8 mouse-deduplication rules were written for a different signal. There is also no runtime harness in this environment to verify that regression, so the change would be unverifiable here.
+- **Revisit conditions.** Revisit if (a) AV/EDR friction is observed in the field (blocks, warnings, or reports against the hook), (b) input latency attributable to the hook is measured, or (c) a keyboard-only idle source appears that needs no hook. Any revisit should preserve the "no key identity or content is read" bound above.
 
 ---
 

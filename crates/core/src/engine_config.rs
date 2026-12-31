@@ -202,13 +202,30 @@ impl EngineConfigStore {
     }
 
     /// Stores API settings and the key (the key goes to the OS vault only).
+    ///
+    /// The vault write is rolled back (prior key restored, or the new key
+    /// deleted when there was none) if the settings write fails, so a failed
+    /// save never leaves an orphaned key or half-written settings behind.
     pub fn save_api(&self, api: &ApiSettings, key: &str) -> Result<(), EngineConfigError> {
-        self.vault
-            .set(&Self::vault_name(api.provider), key.trim().as_bytes())?;
-        self.settings.set(KEY_PROVIDER, api.provider.id())?;
-        self.settings.set(KEY_MODEL, &api.model)?;
-        self.settings
-            .set(KEY_BASE_URL, api.base_url.as_deref().unwrap_or(""))?;
+        let name = Self::vault_name(api.provider);
+        let prior = self.vault.get(&name)?;
+        self.vault.set(&name, key.trim().as_bytes())?;
+        let entries = [
+            (KEY_PROVIDER.to_string(), api.provider.id().to_string()),
+            (KEY_MODEL.to_string(), api.model.clone()),
+            (
+                KEY_BASE_URL.to_string(),
+                api.base_url.clone().unwrap_or_default(),
+            ),
+        ];
+        if let Err(err) = self.settings.set_many(&entries) {
+            // Best-effort: the original error is what the caller needs.
+            let _ = match &prior {
+                Some(prior) => self.vault.set(&name, prior),
+                None => self.vault.delete(&name),
+            };
+            return Err(err.into());
+        }
         Ok(())
     }
 
@@ -308,6 +325,27 @@ mod tests {
         }
     }
 
+    /// Settings store that fails every write to one key, delegating the rest.
+    struct FailingSettings {
+        inner: Arc<dyn SettingsStore>,
+        fail_key: &'static str,
+    }
+
+    impl SettingsStore for FailingSettings {
+        fn get(&self, key: &str) -> Result<Option<String>, SettingsError> {
+            self.inner.get(key)
+        }
+        fn set(&self, key: &str, value: &str) -> Result<(), SettingsError> {
+            if key == self.fail_key {
+                return Err(SettingsError::Db(rusqlite::Error::InvalidQuery));
+            }
+            self.inner.set(key, value)
+        }
+        fn delete(&self, key: &str) -> Result<bool, SettingsError> {
+            self.inner.delete(key)
+        }
+    }
+
     fn store() -> (EngineConfigStore, Arc<dyn SettingsStore>, Arc<MemVault>) {
         let db = Arc::new(Db::open_in_memory().expect("db"));
         let settings: Arc<dyn SettingsStore> = Arc::new(SqliteSettingsStore::new(db));
@@ -365,6 +403,65 @@ mod tests {
             Readiness::Api { provider: "OpenAI" }
         );
         assert!(s.readiness(None).expect("r").is_cloud());
+    }
+
+    #[test]
+    fn save_api_restores_prior_key_when_settings_write_fails() {
+        let (s, settings, vault) = store();
+        let prior = ApiSettings {
+            provider: ApiProvider::OpenAi,
+            model: "gpt-4o-mini".into(),
+            base_url: None,
+        };
+        s.save_api(&prior, TEST_KEY).expect("prior save");
+
+        let failing: Arc<dyn SettingsStore> = Arc::new(FailingSettings {
+            inner: settings.clone(),
+            fail_key: KEY_MODEL,
+        });
+        let failing_store = EngineConfigStore::new(failing, vault.clone());
+        let replacement = ApiSettings {
+            provider: ApiProvider::OpenAi,
+            model: "gpt-4o".into(),
+            base_url: None,
+        };
+        assert!(failing_store.save_api(&replacement, "new-key").is_err());
+
+        // Vault rolled back to the prior key, settings unchanged.
+        assert_eq!(
+            vault
+                .get("handcraft.api.key.openai")
+                .expect("v")
+                .expect("prior key")
+                .as_slice(),
+            TEST_KEY.as_bytes()
+        );
+        assert_eq!(
+            settings.get(KEY_MODEL).expect("m").as_deref(),
+            Some("gpt-4o-mini")
+        );
+        assert_eq!(
+            settings.get(KEY_PROVIDER).expect("p").as_deref(),
+            Some("openai")
+        );
+    }
+
+    #[test]
+    fn save_api_deletes_new_key_when_settings_write_fails_without_prior() {
+        let (s, settings, vault) = store();
+        let failing: Arc<dyn SettingsStore> = Arc::new(FailingSettings {
+            inner: settings,
+            fail_key: KEY_MODEL,
+        });
+        let failing_store = EngineConfigStore::new(failing, vault.clone());
+        let api = ApiSettings {
+            provider: ApiProvider::OpenAi,
+            model: "gpt-4o-mini".into(),
+            base_url: None,
+        };
+        assert!(failing_store.save_api(&api, TEST_KEY).is_err());
+        assert!(vault.get("handcraft.api.key.openai").expect("v").is_none());
+        assert!(s.api_key(ApiProvider::OpenAi).expect("k").is_none());
     }
 
     #[test]

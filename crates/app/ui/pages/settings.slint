@@ -67,10 +67,11 @@ export component SettingsPage inherits Rectangle {
     in-out property <int> history-max-days-index: 0;
     in property <string> storage-usage-text: "Cache 0.0 MB · History 0.0 MB · Limit 30 MB";
     in property <bool> storage-over-limit-warning: false;
-    in-out property <bool> dirty: false;
+    in property <bool> api-busy: false;
+    // Immediate save: every control persists on commit (toggle/change, or
+    // after typing pauses for text lists). There is no dirty/Save/Discard
+    // state, so nothing can be silently discarded.
     callback prefs-changed();
-    callback save-clicked();
-    callback discard-clicked();
     callback clean-storage-now();
     callback run-setup-again();
     callback toggle-run-on-startup(bool);
@@ -89,17 +90,14 @@ export component SettingsPage inherits Rectangle {
 
     background: transparent;
 
-    FocusScope {
-        key-pressed(event) => {
-            if (root.recording-hotkey) {
-                return accept;
-            }
-            if (event.modifiers.control && (event.text == "s" || event.text == "S") && root.dirty) {
-                root.save-clicked();
-                return accept;
-            }
-            return reject;
-        }
+    // NeonInput exposes no blur/Enter commit callback, so the two
+    // comma-separated list inputs save after typing pauses instead of
+    // on every keystroke.
+    commit-timer := Timer {
+        interval: 500ms;
+        running: false;
+        triggered => { root.prefs-changed(); }
+    }
 
     VerticalLayout {
         ScrollView {
@@ -162,7 +160,7 @@ export component SettingsPage inherits Rectangle {
                 NeonToggle {
                     text: "Use GPU acceleration";
                     checked <=> root.use-gpu;
-                    toggled => { root.dirty = true; }
+                    toggled => { root.prefs-changed(); }
                 }
 
                 Text {
@@ -203,9 +201,17 @@ export component SettingsPage inherits Rectangle {
                 HorizontalLayout {
                     spacing: Space.s8;
                     NeonComboBox {
+                        label-text: "API provider";
                         model: ["Gemini", "DeepSeek", "OpenAI", "Claude", "Nemotron", "Grok", "Custom (OpenRouter / etc.)"];
                         current-index <=> root.api-provider-index;
                         selected(i) => {
+                            // A key typed for another provider must never be
+                            // sent to this one; an empty field falls back to
+                            // this provider's own vault key on Connect/Test.
+                            root.api-key = "";
+                            if (i != 6) {
+                                root.api-base-url = "";
+                            }
                             if (i == root.saved-api-provider-index) {
                                 root.api-model = root.saved-api-model;
                             } else {
@@ -236,8 +242,9 @@ export component SettingsPage inherits Rectangle {
                 HorizontalLayout {
                     spacing: Space.s8;
                     NeonButton {
-                        text: root.api-connected ? "Disconnect API" : "Connect API (Unload Local)";
+                        text: root.api-busy && !root.api-connected ? "Connecting…" : root.api-connected ? "Disconnect API" : "Connect API (Unload Local)";
                         kind: "primary";
+                        enabled: !root.api-busy;
                         clicked => {
                             if (root.api-connected) {
                                 root.disconnect-api();
@@ -247,8 +254,9 @@ export component SettingsPage inherits Rectangle {
                         }
                     }
                     NeonButton {
-                        text: "Test connection";
+                        text: root.api-busy ? "Testing…" : "Test connection";
                         kind: "secondary";
+                        enabled: !root.api-busy;
                         clicked => {
                             root.test-api(root.api-provider-index, root.api-base-url, root.api-key, root.api-model);
                         }
@@ -307,20 +315,20 @@ export component SettingsPage inherits Rectangle {
                 NeonToggle {
                     text: "Fix the sentence I just wrote, quietly, when I pause";
                     checked <=> root.auto-enabled;
-                    toggled => { root.dirty = true; }
+                    toggled => { root.prefs-changed(); }
                 }
 
                 NeonToggle {
                     text: "Underline spelling mistakes";
                     checked <=> root.underline-spelling;
-                    toggled => { root.dirty = true; }
+                    toggled => { root.prefs-changed(); }
                 }
 
                 NeonToggle {
                     text: "Let auto mode send sentences to my API provider";
                     enabled: root.api-connected;
                     checked <=> root.api-auto-opt-in;
-                    toggled => { root.dirty = true; }
+                    toggled => { root.prefs-changed(); }
                 }
 
                 Text {
@@ -335,7 +343,7 @@ export component SettingsPage inherits Rectangle {
                     text: "Allow the API in every app";
                     enabled: root.api-connected && root.api-auto-opt-in;
                     checked <=> root.api-all-apps;
-                    toggled => { root.dirty = true; }
+                    toggled => { root.prefs-changed(); }
                 }
 
                 Text {
@@ -348,7 +356,7 @@ export component SettingsPage inherits Rectangle {
                     enabled: root.api-connected && root.api-auto-opt-in && !root.api-all-apps;
                     placeholder-text: "winword.exe, notepad.exe";
                     text <=> root.api-allowed-apps;
-                    edited => { root.dirty = true; }
+                    edited(text) => { commit-timer.restart(); }
                 }
 
                 Text {
@@ -360,7 +368,7 @@ export component SettingsPage inherits Rectangle {
                 NeonInput {
                     placeholder-text: "code.exe";
                     text <=> root.blocked-apps;
-                    edited => { root.dirty = true; }
+                    edited(text) => { commit-timer.restart(); }
                 }
 
                 Text {
@@ -383,9 +391,10 @@ export component SettingsPage inherits Rectangle {
                     NeonComboBox {
                         horizontal-stretch: 1;
                         enabled: root.api-connected && root.api-auto-opt-in;
+                        label-text: "API check mode";
                         model: ["Smart", "Economy"];
                         current-index <=> root.api-mode-index;
-                        selected => { root.dirty = true; }
+                        selected => { root.prefs-changed(); }
                     }
                 }
 
@@ -400,11 +409,12 @@ export component SettingsPage inherits Rectangle {
                     }
                     NeonSlider {
                         horizontal-stretch: 1;
+                        label-text: "Max API checks per hour";
                         minimum: 20;
                         maximum: 600;
                         step: 10;
                         value <=> root.api-checks-per-hour;
-                        changed(v) => { root.dirty = true; }
+                        changed(v) => { root.prefs-changed(); }
                     }
                 }
 
@@ -436,7 +446,7 @@ export component SettingsPage inherits Rectangle {
                 NeonToggle {
                     text: "Show typing animation";
                     checked <=> root.typing-anim-enabled;
-                    toggled => { root.dirty = true; }
+                    toggled => { root.prefs-changed(); }
                 }
 
                 HorizontalLayout {
@@ -450,9 +460,10 @@ export component SettingsPage inherits Rectangle {
                     }
                     NeonComboBox {
                         horizontal-stretch: 1;
+                        label-text: "Typing animation";
                         model: ["Plasma wave", "Neon spectrum", "Holo scanline", "Particle stream", "DNA helix", "Glitch bars", "Energy ribbon", "Pulse grid", "Nebula wave", "Cyber sparks"];
                         current-index <=> root.typing-style;
-                        selected(v) => { root.dirty = true; }
+                        selected(v) => { root.prefs-changed(); }
                     }
                     Rectangle {
                         width: 120px;
@@ -480,10 +491,11 @@ export component SettingsPage inherits Rectangle {
                     }
                     NeonSlider {
                         horizontal-stretch: 1;
+                        label-text: "Typing animation opacity";
                         minimum: 10;
                         maximum: 100;
                         value <=> root.typing-opacity;
-                        changed(v) => { root.dirty = true; }
+                        changed(v) => { root.prefs-changed(); }
                     }
                 }
 
@@ -498,9 +510,10 @@ export component SettingsPage inherits Rectangle {
                     }
                     NeonComboBox {
                         horizontal-stretch: 1;
+                        label-text: "Loading animation";
                         model: ["Reactor core", "Quantum orbit", "Hyper-sweep bar", "Holo scanner", "Neon heartbeat", "Aurora flow", "Hex charge", "Warp tunnel", "Prism vortex", "Starlight ring"];
                         current-index <=> root.loading-style;
-                        selected(v) => { root.dirty = true; }
+                        selected(v) => { root.prefs-changed(); }
                     }
                     Rectangle {
                         width: 120px;
@@ -529,17 +542,18 @@ export component SettingsPage inherits Rectangle {
                     }
                     NeonSlider {
                         horizontal-stretch: 1;
+                        label-text: "Loading animation opacity";
                         minimum: 30;
                         maximum: 100;
                         value <=> root.loading-opacity;
-                        changed(v) => { root.dirty = true; }
+                        changed(v) => { root.prefs-changed(); }
                     }
                 }
 
                 NeonToggle {
                     text: "Show what will change before fixing";
                     checked <=> root.preview-changes;
-                    toggled => { root.dirty = true; }
+                    toggled => { root.prefs-changed(); }
                 }
 
                 HorizontalLayout {
@@ -553,11 +567,12 @@ export component SettingsPage inherits Rectangle {
                     }
                     NeonSlider {
                         horizontal-stretch: 1;
+                        label-text: "Preview time";
                         minimum: 0;
                         maximum: 1500;
                         step: 100;
                         value <=> root.preview-ms;
-                        changed(v) => { root.dirty = true; }
+                        changed(v) => { root.prefs-changed(); }
                     }
                 }
 
@@ -572,11 +587,12 @@ export component SettingsPage inherits Rectangle {
                     }
                     NeonSlider {
                         horizontal-stretch: 1;
+                        label-text: "Fix after I stop typing for";
                         minimum: 1.5;
                         maximum: 10.0;
                         step: 0.5;
                         value <=> root.auto-pause-sec;
-                        changed(v) => { root.dirty = true; }
+                        changed(v) => { root.prefs-changed(); }
                     }
                 }
             }
@@ -600,27 +616,27 @@ export component SettingsPage inherits Rectangle {
                 NeonToggle {
                     text: "Hide the pill when nothing is happening (" + root.hotkey-pill-label + ")";
                     checked <=> root.pill-hidden;
-                    toggled => { root.dirty = true; }
+                    toggled => { root.prefs-changed(); }
                 }
 
                 NeonToggle {
                     text: "Play soft sounds";
                     checked <=> root.sound-enabled;
-                    toggled => { root.dirty = true; }
+                    toggled => { root.prefs-changed(); }
                 }
 
                 NeonToggle {
                     text: "UI click sounds";
                     enabled: root.sound-enabled;
                     checked <=> root.ui-sounds;
-                    toggled => { root.dirty = true; }
+                    toggled => { root.prefs-changed(); }
                 }
 
                 NeonToggle {
                     text: "Hover sounds";
                     enabled: root.sound-enabled && root.ui-sounds;
                     checked <=> root.hover-sounds;
-                    toggled => { root.dirty = true; }
+                    toggled => { root.prefs-changed(); }
                 }
 
                 HorizontalLayout {
@@ -634,10 +650,11 @@ export component SettingsPage inherits Rectangle {
                     }
                     NeonSlider {
                         horizontal-stretch: 1;
+                        label-text: "Volume";
                         minimum: 0;
                         maximum: 100;
                         value <=> root.sound-volume;
-                        changed(v) => { root.dirty = true; }
+                        changed(v) => { root.prefs-changed(); }
                     }
                 }
 
@@ -652,9 +669,10 @@ export component SettingsPage inherits Rectangle {
                     }
                     NeonComboBox {
                         horizontal-stretch: 1;
+                        label-text: "Accent preset";
                         model: ["Cyber", "Synthwave", "Matrix", "Solar", "Lavender and mint", "Dusk", "Sage"];
                         current-index <=> root.accent-index;
-                        selected(v) => { root.dirty = true; }
+                        selected(v) => { root.prefs-changed(); }
                     }
                 }
 
@@ -687,7 +705,7 @@ export component SettingsPage inherits Rectangle {
                 NeonToggle {
                     text: "Auto-delete when storage is over the limit";
                     checked <=> root.storage-auto-clean;
-                    toggled => { root.dirty = true; root.prefs-changed(); }
+                    toggled => { root.prefs-changed(); }
                 }
 
                 HorizontalLayout {
@@ -702,11 +720,12 @@ export component SettingsPage inherits Rectangle {
                     }
                     NeonSlider {
                         horizontal-stretch: 1;
+                        label-text: "Storage limit";
                         minimum: 20;
                         maximum: 50;
                         step: 5;
                         value <=> root.storage-limit-mb;
-                        changed(v) => { root.dirty = true; root.prefs-changed(); }
+                        changed(v) => { root.prefs-changed(); }
                     }
                 }
 
@@ -722,9 +741,10 @@ export component SettingsPage inherits Rectangle {
                     }
                     NeonComboBox {
                         horizontal-stretch: 1;
+                        label-text: "When over the limit, delete";
                         model: ["Marked items first, then oldest", "Only marked items"];
                         current-index <=> root.clean-mode-index;
-                        selected => { root.dirty = true; root.prefs-changed(); }
+                        selected => { root.prefs-changed(); }
                     }
                 }
 
@@ -748,9 +768,10 @@ export component SettingsPage inherits Rectangle {
                     }
                     NeonComboBox {
                         horizontal-stretch: 1;
+                        label-text: "Delete history older than";
                         model: ["Never", "7 days", "30 days", "90 days"];
                         current-index <=> root.history-max-days-index;
-                        selected => { root.dirty = true; root.prefs-changed(); }
+                        selected => { root.prefs-changed(); }
                     }
                 }
 
@@ -1002,50 +1023,5 @@ export component SettingsPage inherits Rectangle {
     }
     }
 
-        // Floating Glass Save bar
-        GlassPanel {
-            height: 56px;
-            active-glow: root.dirty;
-            corner-radius: Palette.r-md;
-
-            HorizontalLayout {
-                padding-left: Space.s16;
-                padding-right: Space.s16;
-                spacing: Space.s12;
-                alignment: space-between;
-
-                Text {
-                    text: root.dirty ? "Unsaved changes" : "All changes saved ✓";
-                    font-family: Palette.font-ui;
-                    font-size: Type.body;
-                    color: root.dirty ? Accent.a : Palette.ink-2;
-                    vertical-alignment: center;
-                }
-
-                HorizontalLayout {
-                    spacing: Space.s8;
-                    alignment: end;
-
-                    NeonButton {
-                        text: "Discard";
-                        kind: "secondary";
-                        enabled: root.dirty;
-                        clicked => {
-                            root.discard-clicked();
-                        }
-                    }
-
-                    NeonButton {
-                        text: "Save";
-                        kind: "primary";
-                        enabled: root.dirty;
-                        clicked => {
-                            root.save-clicked();
-                        }
-                    }
-                }
-            }
-        }
-    }
     }
 }

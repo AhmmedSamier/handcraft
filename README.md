@@ -8,7 +8,7 @@ A quiet writing companion for any app's text box. It fixes your spelling and gra
 - **Auto mode:** pause for a moment and Handcraft quietly fixes the sentence you just wrote, in place. Ctrl+Z (or `Ctrl+Alt+Z`) undoes it, and a small Undo chip stays for a few seconds.
 - **A pill, not a window:** a thin, soft glass line that only grows when it has something to say. Drag it anywhere, hide it completely with `Ctrl+Alt+H`.
 - **Fix**, **Rewrite** by instruction, and **Improve prompt** from the popup (`Ctrl+Alt+Space`).
-- **Local or API:** the local model is the default. You can connect an API provider instead, and switching back is one click.
+- **Local or API:** the local model is the default. You can connect an API provider instead, and switching back is one click — from the tray menu or with `Ctrl+Alt+E`.
 - **Non-English safety:** non-English text (including Hinglish and Devanagari) is left untouched.
 - **Encrypted local cache:** identical requests return instantly from an encrypted SQLite cache.
 - **Model manager:** resumable, SHA-256-verified downloads, local GGUF import and a recommendation that fits your hardware.
@@ -39,4 +39,4 @@ Download the installer or the portable zip from the [Releases](../../releases) p
 
 Launching a second copy can wake/activate the running instance (it may take up to ~30 s).
 
-The first time you type, the pill offers to set up a model (the recommended one for your PC) or to connect an API.
+On first run, Handcraft opens a setup wizard: pick the recommended local model for your PC or connect an API, then try a fix. You can skip it and reopen it any time from **Settings → About → Run setup again**.
