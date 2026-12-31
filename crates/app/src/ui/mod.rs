@@ -32,8 +32,8 @@ use crate::hotkey::{
 };
 use crate::ui::toast::{ToastKind, show_toast};
 use crate::{
-    AppTray, HotkeyRowItem, MainWindow, PillWindow, PopupWindow, SetupWindow, SoundFx,
-    StitchWindow, UnderlineWindow,
+    AppTray, HotkeyRowItem, MainWindow, PillWindow, PopupWindow, SoundFx, StitchWindow,
+    UnderlineWindow,
 };
 
 /// Shared handle allowing background tasks to update the system tray status line.
@@ -45,6 +45,9 @@ pub struct TraySlot {
 struct TrayState {
     weak: Weak<AppTray>,
     hotkey_available: bool,
+    /// Last non-notice status line, so a temporary ON/OFF notice can be
+    /// undone instead of permanently overwriting e.g. "Model unloaded".
+    underlying: Option<String>,
 }
 
 impl TraySlot {
@@ -57,16 +60,33 @@ impl TraySlot {
         *guard = Some(TrayState {
             weak,
             hotkey_available,
+            underlying: Some(if hotkey_available {
+                "Model unloaded".to_string()
+            } else {
+                "Hotkey unavailable".to_string()
+            }),
         });
+    }
+
+    /// Records the current non-notice status line (e.g. the startup line
+    /// set directly on the tray) for later restoration.
+    pub fn set_underlying_status(&self, text: String) {
+        let mut guard = match self.inner.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Some(tray) = guard.as_mut() {
+            tray.underlying = Some(text);
+        }
     }
 
     /// Updates the tray status line to reflect `status` when the hotkey is available.
     pub fn update_for_engine(&self, status: &EngineStatus) {
-        let guard = match self.inner.lock() {
+        let mut guard = match self.inner.lock() {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
         };
-        let Some(tray) = guard.as_ref() else {
+        let Some(tray) = guard.as_mut() else {
             return;
         };
         if !tray.hotkey_available {
@@ -74,10 +94,74 @@ impl TraySlot {
         }
         let weak = tray.weak.clone();
         let line = format_tray_status(status);
+        tray.underlying = Some(line.clone());
         // Intentionally ignore: UI event loop may have already exited during shutdown.
         let _ = slint::invoke_from_event_loop(move || {
             if let Some(tray) = weak.upgrade() {
                 tray.set_status_line(line.into());
+            }
+        });
+    }
+
+    /// Restores the tray status line recorded by [`Self::set_underlying_status`]
+    /// or [`Self::update_for_engine`] after a temporary notice, re-deriving
+    /// from `status` when nothing was recorded.
+    pub fn restore_status_line(&self, status: &EngineStatus) {
+        let guard = match self.inner.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let Some(tray) = guard.as_ref() else {
+            return;
+        };
+        let line = tray.underlying.clone().unwrap_or_else(|| {
+            if tray.hotkey_available {
+                format_tray_status(status)
+            } else {
+                "Hotkey unavailable".to_string()
+            }
+        });
+        let weak = tray.weak.clone();
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(tray) = weak.upgrade() {
+                tray.set_status_line(line.into());
+            }
+        });
+    }
+
+    /// Sets the tray status line unconditionally (e.g. an ON/OFF notice the
+    /// pill suppressed because it is hidden or a fullscreen app is active).
+    /// This does not replace the recorded underlying line; call
+    /// [`Self::restore_status_line`] after the notice dwell to undo it.
+    pub fn set_status_line(&self, text: String) {
+        let guard = match self.inner.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let Some(tray) = guard.as_ref() else {
+            return;
+        };
+        let weak = tray.weak.clone();
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(tray) = weak.upgrade() {
+                tray.set_status_line(text.into());
+            }
+        });
+    }
+
+    /// Updates the tray's engine item (Local vs API/cloud).
+    pub fn update_engine(&self, cloud: bool) {
+        let guard = match self.inner.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let Some(tray) = guard.as_ref() else {
+            return;
+        };
+        let weak = tray.weak.clone();
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(tray) = weak.upgrade() {
+                tray.set_cloud(cloud);
             }
         });
     }
@@ -284,7 +368,10 @@ pub fn dispatch_command(
                 });
             }
             AppCommand::PauseCurrentApp => auto::handle_pause_current_app(state, main_weak).await,
-            AppCommand::ToggleEngine => auto::handle_toggle_engine(state, main_weak).await,
+            AppCommand::ToggleEngine => {
+                auto::handle_toggle_engine(Arc::clone(&state), main_weak).await;
+                tray_slot.update_engine(state.readiness().is_cloud());
+            }
             AppCommand::ToggleAuto => {
                 auto::handle_toggle_auto(Arc::clone(&state), main_weak).await;
                 tray_slot.update_auto_enabled(state.prefs_now().auto_enabled);
@@ -292,17 +379,13 @@ pub fn dispatch_command(
             AppCommand::TogglePill => auto::handle_toggle_pill(state, main_weak).await,
             AppCommand::SavePrefs { prefs, report } => {
                 let enabled = prefs.auto_enabled;
+                // Settings save immediately on commit (no dirty state);
+                // `report` only controls the toast on the explicit path.
                 match auto::handle_save_prefs(Arc::clone(&state), *prefs).await {
                     Ok(()) => {
                         auto::push_storage_status(&state, &main_weak);
                         tray_slot.update_auto_enabled(enabled);
                         if report {
-                            let weak = main_weak.clone();
-                            let _ = slint::invoke_from_event_loop(move || {
-                                if let Some(win) = weak.upgrade() {
-                                    win.set_settings_dirty(false);
-                                }
-                            });
                             toast::show_toast(&main_weak, "Settings saved", ToastKind::Success);
                         } else {
                             // Keep the settings page in step with what is
@@ -313,12 +396,6 @@ pub fn dispatch_command(
                     Err(err) => {
                         tracing::warn!(error = %err, "failed to save preferences");
                         if report {
-                            let weak = main_weak.clone();
-                            let _ = slint::invoke_from_event_loop(move || {
-                                if let Some(win) = weak.upgrade() {
-                                    win.set_settings_dirty(true);
-                                }
-                            });
                             toast::show_toast(
                                 &main_weak,
                                 format!("Could not save settings: {err}"),
@@ -424,7 +501,6 @@ pub fn dispatch_command(
                 auto::handle_enable_auto_mode(Arc::clone(&state), main_weak).await;
                 tray_slot.update_auto_enabled(state.prefs_now().auto_enabled);
             }
-            AppCommand::PrepareSetupCard => auto::handle_prepare_setup(state).await,
             AppCommand::DownloadRecommended => {
                 auto::handle_download_recommended(state, main_weak).await;
             }
@@ -491,8 +567,6 @@ pub struct GuiWindows {
     pub stitch: StitchWindow,
     /// The spelling/grammar underline overlay.
     pub underline: UnderlineWindow,
-    /// The first-run setup card.
-    pub setup: SetupWindow,
 }
 
 pub fn run_gui(
@@ -510,29 +584,20 @@ pub fn run_gui(
         pill: pill_win,
         stitch: stitch_win,
         underline: underline_win,
-        setup: setup_win,
     } = windows;
     underline::install(underline_win);
     window.set_app_version(env!("CARGO_PKG_VERSION").into());
     wire_callbacks(&window, &popup, rt, &state);
     {
         let weak_main = window.as_weak();
-        let weak_api = window.as_weak();
         pill::install(
             Arc::clone(&state),
             rt,
+            tray_slot.clone(),
             pill_win,
             stitch_win,
-            setup_win,
             move || {
                 if let Some(win) = weak_main.upgrade() {
-                    // Intentionally ignore: showing a window cannot recover if the platform fails.
-                    let _ = win.show();
-                }
-            },
-            move || {
-                if let Some(win) = weak_api.upgrade() {
-                    win.set_active_tab("settings".into());
                     // Intentionally ignore: showing a window cannot recover if the platform fails.
                     let _ = win.show();
                 }
@@ -642,13 +707,15 @@ pub fn run_gui(
                 tray.as_weak(),
                 _hotkey.as_ref().is_some_and(HotkeyHandle::any_active),
             );
-            if _hotkey.is_none() {
-                tray.set_status_line("Hotkey unavailable".into());
+            let initial_line = if _hotkey.is_none() {
+                "Hotkey unavailable".to_string()
             } else if let Some(msg) = failed_tray {
-                tray.set_status_line(msg.into());
+                msg
             } else {
-                tray.set_status_line("Model unloaded".into());
-            }
+                "Model unloaded".to_string()
+            };
+            tray.set_status_line(initial_line.clone().into());
+            tray_slot.set_underlying_status(initial_line);
             let weak_open = window.as_weak();
             tray.on_open_window(move || {
                 if let Some(win) = weak_open.upgrade() {
@@ -659,8 +726,11 @@ pub fn run_gui(
                 }
             });
             tray.set_auto_enabled(state.prefs_now().auto_enabled);
+            tray.set_cloud(state.readiness().is_cloud());
             let rt_auto = Rc::clone(rt);
             tray.on_toggle_auto(move || rt_auto.send(AppCommand::ToggleAuto));
+            let rt_engine = Rc::clone(rt);
+            tray.on_toggle_engine(move || rt_engine.send(AppCommand::ToggleEngine));
             let rt_pill = Rc::clone(rt);
             tray.on_toggle_pill(move || rt_pill.send(AppCommand::TogglePill));
             tray.on_quit_app(|| {
@@ -775,8 +845,18 @@ pub fn run_gui(
         .flatten()
         .unwrap_or_default();
     let is_update = !stored_done.is_empty() && stored_done != env!("CARGO_PKG_VERSION");
-    let show_setup =
-        after_install || stored_done != env!("CARGO_PKG_VERSION") || !state.readiness().is_ready();
+    // A user who deferred the wizard for this version is not re-onboarded
+    // on every launch while no engine is ready yet; a version change
+    // (or a fresh install) still shows it.
+    let deferred = state
+        .settings
+        .get(setup::SETUP_DEFERRED_KEY)
+        .ok()
+        .flatten()
+        .is_some_and(|v| v == env!("CARGO_PKG_VERSION"));
+    let show_setup = after_install
+        || stored_done != env!("CARGO_PKG_VERSION")
+        || (!state.readiness().is_ready() && !deferred);
 
     if show_setup {
         window.set_active_tab("setup".into());
@@ -865,32 +945,6 @@ fn wire_callbacks(
     }
     {
         let rt = Rc::clone(rt);
-        let weak = window.as_weak();
-        let state = Arc::clone(state);
-        window.on_save_prefs(move || {
-            if let Some(win) = weak.upgrade() {
-                let prefs = auto::prefs_from_window(&win, &state.prefs_now());
-                // Dirty flag and success toast are applied by the dispatch
-                // only after the durable write succeeds.
-                rt.send(AppCommand::SavePrefs {
-                    prefs: Box::new(prefs),
-                    report: true,
-                });
-            }
-        });
-    }
-    {
-        let weak = window.as_weak();
-        let state = Arc::clone(state);
-        window.on_discard_prefs(move || {
-            auto::push_prefs(&weak, &state.prefs_now());
-            if let Some(win) = weak.upgrade() {
-                win.set_settings_dirty(false);
-            }
-        });
-    }
-    {
-        let rt = Rc::clone(rt);
         let state = Arc::clone(state);
         window.on_api_consent_accepted(move || {
             let mut prefs = state.prefs_now();
@@ -958,6 +1012,14 @@ fn wire_callbacks(
         let rt = Rc::clone(rt);
         popup.on_close_requested(move || {
             rt.send(AppCommand::ClosePopup);
+        });
+    }
+    {
+        // Retry re-runs the hotkey flow: re-capture, reload if needed,
+        // and start a fresh assist request.
+        let rt = Rc::clone(rt);
+        popup.on_retry_requested(move || {
+            rt.send(AppCommand::HotkeyPressed);
         });
     }
     {
@@ -1247,10 +1309,9 @@ fn wire_callbacks(
     }
     {
         let weak_main = window.as_weak();
+        let state = Arc::clone(state);
         window.on_setup_skip(move || {
-            if let Some(win) = weak_main.upgrade() {
-                win.set_active_tab("models".into());
-            }
+            setup::handle_skip_setup(&state, weak_main.clone());
         });
     }
     {
@@ -1275,6 +1336,9 @@ fn wire_callbacks(
         let rt = Rc::clone(rt);
         let weak_main = window.as_weak();
         window.on_use_recommended_model(move || {
+            // Explicit choice from the recommendation panel (whose
+            // below-minimum wording / slow banner is already visible),
+            // so it bypasses the per-model override confirmation.
             if let Some(win) = weak_main.upgrade() {
                 let id = win.get_models_recommended_id().to_string();
                 if !id.is_empty() {

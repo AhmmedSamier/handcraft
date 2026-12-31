@@ -1,4 +1,11 @@
 //! Input-idle time and process names, read without observing any key contents.
+//!
+//! The `WH_KEYBOARD_LL` hook in this module (accepted decision D22 in
+//! `docs/design-plan.md`, amending D4) stores only `GetTickCount64()` for
+//! physical key presses, checking `kb.flags` only to skip injected events;
+//! it never reads `vkCode`/`scanCode`, so no key identity or content is
+//! observed or sent. It exists for keyboard-only idle timing, which
+//! `GetLastInputInfo` polling cannot provide (it measures any input).
 
 use std::mem::size_of;
 use std::sync::Once;

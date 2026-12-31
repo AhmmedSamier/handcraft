@@ -3,6 +3,12 @@
 use crate::inference::ApiFailure;
 
 /// Programs where auto mode never runs, whatever the settings say.
+///
+/// This is a hardcoded, best-effort defense-in-depth list, not a
+/// comprehensive guarantee: it cannot enumerate every terminal, password
+/// manager, or sensitive app, and it only matches the process executable
+/// name. Other layers (read-only detection, password-field detection, the
+/// user's per-app pause lists) still apply on top of it.
 const NEVER: &[&str] = &[
     "handcraft.exe",
     "cmd.exe",

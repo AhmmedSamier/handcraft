@@ -407,11 +407,9 @@ impl AutoFixController {
                 rx,
             });
         }
-        let request = if cloud {
-            request.primary_only().trust_language()
-        } else {
-            request.primary_only()
-        };
+        // Never trust the language here: the assist service's language gate
+        // must apply to auto-mode requests like every other path.
+        let request = request.primary_only();
         let (ev_tx, mut ev_rx) = mpsc::channel::<AssistEvent>(16);
         let id = self.deps.assist.start(request, ev_tx);
         self.lock().active_request = Some(id);
@@ -680,11 +678,10 @@ impl AutoFixController {
                 self.emit(AutoStatus::Idle, anchor);
                 return;
             };
-            let request = if cloud {
-                request.primary_only().trust_language()
-            } else {
-                request.primary_only()
-            };
+            // Never trust the language here: the assist service's language
+            // gate is the backstop for non-English text (the Tier-0 gate
+            // above only runs when a word lookup is available).
+            let request = request.primary_only();
             let (tx, mut rx) = mpsc::channel::<AssistEvent>(16);
             let id = self.deps.assist.start(request, tx);
             self.lock().active_request = Some(id);
@@ -1001,9 +998,31 @@ impl AutoFixController {
         let bridge = Arc::clone(&self.deps.bridge);
         let snapshot = snapshot.clone();
         let start = span.start_utf16 + prefix_utf16;
-        let end = start + orig_mid.encode_utf16().count() + tail.encode_utf16().count();
-        let expected = format!("{orig_mid}{tail}");
-        let replacement = format!("{fixed_mid}{tail}");
+        let (end, expected, replacement) = if tail.is_empty() {
+            // Only the differing middle changes; the common suffix stays put.
+            (
+                start + orig_mid.encode_utf16().count(),
+                orig_mid.clone(),
+                fixed_mid.clone(),
+            )
+        } else {
+            // The common suffix sits between `orig_mid` and `tail` inside the
+            // sentence, so a range of `orig_mid + tail` would skip it (and land
+            // inside it). Include the suffix, unchanged, so the range ends at
+            // the caret and the paste lands back where the caret was.
+            let span_utf16_len = span.text.encode_utf16().count();
+            let suffix = slice_utf16(
+                &span.text,
+                prefix_utf16 + orig_mid.encode_utf16().count(),
+                span_utf16_len,
+            )
+            .unwrap_or_default();
+            (
+                span.end_utf16 + tail.encode_utf16().count(),
+                format!("{orig_mid}{suffix}{tail}"),
+                format!("{fixed_mid}{suffix}{tail}"),
+            )
+        };
         self.lock().field_view.invalidate();
         tokio::task::spawn_blocking(move || {
             bridge.replace_range(&snapshot, start, end, &expected, &replacement)
@@ -1158,6 +1177,8 @@ mod tests {
         process: String,
         error: Option<BridgeError>,
         replaced: Mutex<Vec<(String, String)>>,
+        replaced_ranges: Mutex<Vec<(usize, usize, String, String)>>,
+        scope: SnapshotScope,
         snapshots: AtomicUsize,
         change_after_first: bool,
     }
@@ -1169,6 +1190,8 @@ mod tests {
                 process: "notepad.exe".to_string(),
                 error: None,
                 replaced: Mutex::new(Vec::new()),
+                replaced_ranges: Mutex::new(Vec::new()),
+                scope: SnapshotScope::Document,
                 snapshots: AtomicUsize::new(0),
                 change_after_first: false,
             })
@@ -1207,7 +1230,7 @@ mod tests {
                     selected_all: false,
                 },
                 process_name: self.process.clone(),
-                scope: SnapshotScope::Document,
+                scope: self.scope,
                 paragraph: UserText::new(text),
                 caret_utf16: caret,
                 anchor: None,
@@ -1218,8 +1241,8 @@ mod tests {
         fn replace_range(
             &self,
             _s: &FieldSnapshot,
-            _a: usize,
-            _b: usize,
+            a: usize,
+            b: usize,
             expected: &str,
             replacement: &str,
         ) -> Result<ReplaceOutcome, BridgeError> {
@@ -1227,6 +1250,12 @@ mod tests {
                 .lock()
                 .expect("lock")
                 .push((expected.to_string(), replacement.to_string()));
+            self.replaced_ranges.lock().expect("lock").push((
+                a,
+                b,
+                expected.to_string(),
+                replacement.to_string(),
+            ));
             Ok(ReplaceOutcome::Replaced)
         }
     }
@@ -1242,6 +1271,7 @@ mod tests {
         script: Script,
         calls: AtomicUsize,
         primary_only_seen: Mutex<Vec<bool>>,
+        skip_language_gate_seen: Mutex<Vec<bool>>,
         requests_seen: Mutex<Vec<String>>,
         delay: Duration,
         words: Option<Arc<dyn crate::fastpath::WordLookup>>,
@@ -1253,6 +1283,7 @@ mod tests {
                 script,
                 calls: AtomicUsize::new(0),
                 primary_only_seen: Mutex::new(Vec::new()),
+                skip_language_gate_seen: Mutex::new(Vec::new()),
                 requests_seen: Mutex::new(Vec::new()),
                 delay: Duration::ZERO,
                 words: None,
@@ -1264,6 +1295,7 @@ mod tests {
                 script,
                 calls: AtomicUsize::new(0),
                 primary_only_seen: Mutex::new(Vec::new()),
+                skip_language_gate_seen: Mutex::new(Vec::new()),
                 requests_seen: Mutex::new(Vec::new()),
                 delay: Duration::ZERO,
                 words: Some(words),
@@ -1282,6 +1314,10 @@ mod tests {
                 .lock()
                 .expect("lock")
                 .push(request.primary_only);
+            self.skip_language_gate_seen
+                .lock()
+                .expect("lock")
+                .push(request.skip_language_gate);
             self.requests_seen
                 .lock()
                 .expect("lock")
@@ -1387,6 +1423,100 @@ mod tests {
             r.assist.primary_only_seen.lock().expect("l").as_slice(),
             [true]
         );
+        assert_eq!(
+            r.assist
+                .skip_language_gate_seen
+                .lock()
+                .expect("l")
+                .as_slice(),
+            [false]
+        );
+    }
+
+    #[tokio::test]
+    async fn cloud_auto_request_does_not_skip_the_language_gate() {
+        // The stub has no word lookup, so the Tier-0 gate in `on_pause` does
+        // not run: the assist service's language gate is the only backstop.
+        // Cloud requests must therefore be built with
+        // `skip_language_gate == false`, like the popup/setup paths.
+        let mut prefs = Prefs {
+            api_auto_opt_in: true,
+            ..Prefs::default()
+        };
+        prefs.rules.api_all_apps = true;
+        let r = rig(
+            StubBridge::new(TYPO),
+            StubAssist::new(Script::Ready("I received your message yesterday.")),
+            Readiness::Api { provider: "OpenAI" },
+            prefs,
+        );
+        r.controller.on_pause().await;
+        assert_eq!(r.assist.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            r.assist.primary_only_seen.lock().expect("l").as_slice(),
+            [true]
+        );
+        assert_eq!(
+            r.assist
+                .skip_language_gate_seen
+                .lock()
+                .expect("l")
+                .as_slice(),
+            [false]
+        );
+    }
+
+    #[tokio::test]
+    async fn paragraph_scope_replace_includes_common_suffix_and_tail() {
+        // Trailing spaces put the caret past the sentence end (non-empty tail)
+        // and " yesterday." is a non-empty common suffix between the differing
+        // middle and the tail. The range must cover middle + suffix + tail.
+        let mut bridge = StubBridge::new("i recieved your mesage yesterday.  ");
+        Arc::get_mut(&mut bridge).expect("unique").scope = SnapshotScope::Paragraph;
+        let r = rig(
+            bridge,
+            StubAssist::new(Script::Ready("I received your message yesterday.")),
+            local(),
+            Prefs::default(),
+        );
+        r.controller.on_pause().await;
+        assert_eq!(
+            r.bridge.replaced_ranges.lock().expect("l").as_slice(),
+            [(
+                0,
+                35,
+                "i recieved your mesage yesterday.  ".to_string(),
+                "I received your message yesterday.  ".to_string(),
+            )]
+        );
+        assert_eq!(
+            r.statuses.lock().expect("l").last(),
+            Some(&AutoStatus::Fixed { words: 3 })
+        );
+    }
+
+    #[tokio::test]
+    async fn paragraph_scope_replace_without_tail_stays_mid_only() {
+        // Caret exactly at the sentence end: no tail to take along, so the
+        // common suffix stays outside the replaced range.
+        let mut bridge = StubBridge::new("i recieved your mesage yesterday.");
+        Arc::get_mut(&mut bridge).expect("unique").scope = SnapshotScope::Paragraph;
+        let r = rig(
+            bridge,
+            StubAssist::new(Script::Ready("I received your message yesterday.")),
+            local(),
+            Prefs::default(),
+        );
+        r.controller.on_pause().await;
+        assert_eq!(
+            r.bridge.replaced_ranges.lock().expect("l").as_slice(),
+            [(
+                0,
+                22,
+                "i recieved your mesage".to_string(),
+                "I received your message".to_string(),
+            )]
+        );
     }
 
     #[tokio::test]
@@ -1472,6 +1602,7 @@ mod tests {
             script: Script::Ready("I received your message yesterday."),
             calls: AtomicUsize::new(0),
             primary_only_seen: Mutex::new(Vec::new()),
+            skip_language_gate_seen: Mutex::new(Vec::new()),
             requests_seen: Mutex::new(Vec::new()),
             delay: Duration::from_millis(150),
             words: None,
@@ -1664,6 +1795,14 @@ mod tests {
         r.controller.on_pause().await;
 
         assert_eq!(r.assist.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            r.assist
+                .skip_language_gate_seen
+                .lock()
+                .expect("l")
+                .as_slice(),
+            [false]
+        );
         assert_eq!(
             r.bridge.replaced.lock().expect("l").as_slice(),
             [(

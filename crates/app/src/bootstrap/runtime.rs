@@ -274,11 +274,8 @@ pub enum AppCommand {
             Option<handcraft_core::hotkeys::Binding>,
         )>,
     },
-    /// Turn auto mode on from the pill's "Auto ○" chip.
+    /// Turn auto mode on from the pill's "Auto off" chip.
     EnableAutoMode,
-    /// Look up the recommended model for the setup card.
-    #[allow(dead_code)]
-    PrepareSetupCard,
     /// Download the recommended model and make it active.
     DownloadRecommended,
     /// Request graceful shutdown of the background runtime.

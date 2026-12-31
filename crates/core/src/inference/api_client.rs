@@ -675,6 +675,36 @@ fn supports_temperature(model: &str) -> bool {
     !m.starts_with("o1") && !m.starts_with("o3") && !m.starts_with("o4") && !m.starts_with("gpt-5")
 }
 
+/// Chat-completions endpoint for the OpenAI-compatible providers.
+///
+/// Providers with their own wire format (Gemini, Claude) return an error
+/// instead of panicking, so a future provider can never abort the process
+/// through this match.
+fn chat_completions_url(
+    provider: ApiProvider,
+    base_url: Option<&str>,
+) -> Result<String, InferenceError> {
+    match provider {
+        ApiProvider::DeepSeek => Ok("https://api.deepseek.com/chat/completions".to_string()),
+        ApiProvider::OpenAi => Ok("https://api.openai.com/v1/chat/completions".to_string()),
+        ApiProvider::Nemotron => {
+            Ok("https://integrate.api.nvidia.com/v1/chat/completions".to_string())
+        }
+        ApiProvider::Grok => Ok("https://api.x.ai/v1/chat/completions".to_string()),
+        ApiProvider::Custom => {
+            let base = base_url.unwrap_or("");
+            if base.ends_with("/chat/completions") {
+                Ok(base.to_string())
+            } else {
+                Ok(format!("{}/chat/completions", base.trim_end_matches('/')))
+            }
+        }
+        ApiProvider::Gemini | ApiProvider::Claude => Err(InferenceError::Protocol(format!(
+            "provider {provider:?} does not use a chat-completions endpoint"
+        ))),
+    }
+}
+
 fn send_provider_request(
     config: &ApiConfig,
     system: &str,
@@ -718,23 +748,7 @@ fn send_provider_request(
         | ApiProvider::Nemotron
         | ApiProvider::Grok
         | ApiProvider::Custom => {
-            let url = match config.provider {
-                ApiProvider::DeepSeek => "https://api.deepseek.com/chat/completions".to_string(),
-                ApiProvider::OpenAi => "https://api.openai.com/v1/chat/completions".to_string(),
-                ApiProvider::Nemotron => {
-                    "https://integrate.api.nvidia.com/v1/chat/completions".to_string()
-                }
-                ApiProvider::Grok => "https://api.x.ai/v1/chat/completions".to_string(),
-                ApiProvider::Custom => {
-                    let base = config.base_url.as_deref().unwrap_or("");
-                    if base.ends_with("/chat/completions") {
-                        base.to_string()
-                    } else {
-                        format!("{}/chat/completions", base.trim_end_matches('/'))
-                    }
-                }
-                _ => unreachable!(),
-            };
+            let url = chat_completions_url(config.provider, config.base_url.as_deref())?;
             let mut body = json!({
                 "model": config.model,
                 "max_tokens": max_tokens,
@@ -841,6 +855,10 @@ fn build_curl_invocation(
 
 /// Runs a spawned process with piped stdin/stdout/stderr, polling `cancel` every ~25 ms
 /// and killing the child if cancelled.
+///
+/// stdout/stderr are drained on dedicated threads *before* stdin is written,
+/// so a child that fills the stdout pipe while the parent is still writing a
+/// large stdin cannot deadlock both sides on full pipe buffers.
 pub fn run_command_with_cancel(
     mut cmd: Command,
     stdin_bytes: &[u8],
@@ -851,9 +869,6 @@ pub fn run_command_with_cancel(
         .stderr(Stdio::piped());
 
     let mut child = cmd.spawn()?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(stdin_bytes)?;
-    }
 
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
@@ -871,6 +886,19 @@ pub fn run_command_with_cancel(
         }
         buf
     });
+
+    if let Some(mut stdin) = child.stdin.take() {
+        if let Err(err) = stdin.write_all(stdin_bytes) {
+            // The child stopped reading (usually because it exited): reap it
+            // and the drain threads instead of leaving them behind.
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = out_handle.join();
+            let _ = err_handle.join();
+            return Err(err.into());
+        }
+        drop(stdin);
+    }
 
     let status = loop {
         if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
@@ -978,6 +1006,62 @@ mod tests {
 
     const SECRET: &str = "sk-test-SECRET-1234567890";
 
+    // Child-process helper for `large_stdin_and_large_stdout_do_not_deadlock`:
+    // when spawned with the env var set, flood stdout (far beyond the pipe
+    // buffer) and only then drain stdin to EOF. A no-op in a normal run.
+    #[test]
+    fn flood_stdout_then_drain_stdin_child() {
+        if std::env::var_os("HANDCRAFT_TEST_FLOOD_STDOUT").is_none() {
+            return;
+        }
+        let mut out = std::io::stdout().lock();
+        let chunk = b"line\n".repeat(20_000);
+        out.write_all(&chunk.repeat(4)).expect("flood stdout");
+        out.flush().expect("flush stdout");
+        drop(out);
+        let mut sink = Vec::new();
+        std::io::stdin()
+            .lock()
+            .read_to_end(&mut sink)
+            .expect("drain stdin");
+        assert_eq!(sink.len(), 200_000);
+    }
+
+    // A child that floods stdout before reading stdin must not deadlock the
+    // parent while the parent writes a large stdin: draining starts before
+    // the write, so the child can finish flooding and start reading, and the
+    // parent's write can complete. Writing stdin first (the old order)
+    // deadlocks both sides on full pipe buffers.
+    #[test]
+    fn large_stdin_and_large_stdout_do_not_deadlock() {
+        use std::time::Instant;
+
+        let exe = std::env::current_exe().expect("current exe");
+        let mut cmd = Command::new(exe);
+        cmd.args([
+            "--exact",
+            "inference::api_client::tests::flood_stdout_then_drain_stdin_child",
+            "--nocapture",
+        ]);
+        cmd.env("HANDCRAFT_TEST_FLOOD_STDOUT", "1");
+        let stdin_bytes = vec![b'x'; 200_000];
+        let started = Instant::now();
+        let (status, stdout, _) =
+            run_command_with_cancel(cmd, &stdin_bytes, None).expect("run child");
+        assert!(
+            started.elapsed() < Duration::from_secs(15),
+            "run_command_with_cancel hung: {:?}",
+            started.elapsed()
+        );
+        assert!(status.success(), "child failed: {status}");
+        // The test harness adds its own summary lines to the child's stdout.
+        assert!(
+            stdout.len() >= 400_000,
+            "stdout was not fully drained: {}",
+            stdout.len()
+        );
+    }
+
     #[test]
     fn curl_command_line_never_contains_the_key_or_the_text() {
         let body = json!({ "messages": [{ "role": "user", "content": "private sentence here" }] });
@@ -1001,6 +1085,41 @@ mod tests {
         assert!(!escaped.contains('\n'));
         assert!(!escaped.contains("\"\n"));
         assert_eq!(curl_config_escape("a\\b"), "a\\\\b");
+    }
+
+    #[test]
+    fn chat_completions_url_covers_compatible_providers_only() {
+        assert_eq!(
+            chat_completions_url(ApiProvider::DeepSeek, None).expect("deepseek"),
+            "https://api.deepseek.com/chat/completions"
+        );
+        assert_eq!(
+            chat_completions_url(ApiProvider::OpenAi, None).expect("openai"),
+            "https://api.openai.com/v1/chat/completions"
+        );
+        assert_eq!(
+            chat_completions_url(ApiProvider::Nemotron, None).expect("nemotron"),
+            "https://integrate.api.nvidia.com/v1/chat/completions"
+        );
+        assert_eq!(
+            chat_completions_url(ApiProvider::Grok, None).expect("grok"),
+            "https://api.x.ai/v1/chat/completions"
+        );
+        assert_eq!(
+            chat_completions_url(ApiProvider::Custom, Some("https://x.example/v1/")).expect("c"),
+            "https://x.example/v1/chat/completions"
+        );
+        assert_eq!(
+            chat_completions_url(
+                ApiProvider::Custom,
+                Some("https://x.example/v1/chat/completions")
+            )
+            .expect("c"),
+            "https://x.example/v1/chat/completions"
+        );
+        // Own-format providers are an error, never a panic.
+        assert!(chat_completions_url(ApiProvider::Gemini, None).is_err());
+        assert!(chat_completions_url(ApiProvider::Claude, None).is_err());
     }
 
     #[test]

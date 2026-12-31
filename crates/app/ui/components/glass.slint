@@ -103,10 +103,19 @@ export component SpaceBackdrop inherits Rectangle {
 }
 
 // Capsule tab bar with a sliding jelly puck, rotating neon border, pulsing glow, and Path icons.
+// Keyboard: tabs are focusable; Left/Right (wrapping) and Home/End move
+// focus and select, Enter/Space activate the focused tab. Roles are
+// `tab-list` on the bar and `tab` per tab. Slint 1.19.1 has no
+// accessible-selected property, so selection is conveyed by the puck
+// highlight and the tab's own label; keyboard users hear the tab they
+// land on as they arrow through.
 export component NeonTabBar inherits Rectangle {
     in-out property <string> active-tab: "models";
     in property <bool> window-active: true;
     callback select-tab(string);
+
+    accessible-role: AccessibleRole.tab-list;
+    accessible-label: "Main sections";
 
     private property <float> spin: 0.0;
     private property <float> pulse: 0.0;
@@ -159,9 +168,48 @@ export component NeonTabBar inherits Rectangle {
         Rectangle {
             width: root.tab-w;
             height: 36px;
+            accessible-role: AccessibleRole.tab;
+            accessible-label: "Models";
+            border-width: scope0.has-focus ? 1.5px : 0px;
+            border-color: Accent.a;
+            scope0 := FocusScope {
+                key-pressed(event) => {
+                    if event.text == Key.RightArrow {
+                        scope1.focus();
+                        SoundFx.play("tab");
+                        root.select-tab("cache");
+                        return accept;
+                    }
+                    if event.text == Key.LeftArrow {
+                        scope3.focus();
+                        SoundFx.play("tab");
+                        root.select-tab("settings");
+                        return accept;
+                    }
+                    if event.text == Key.Home {
+                        scope0.focus();
+                        SoundFx.play("tab");
+                        root.select-tab("models");
+                        return accept;
+                    }
+                    if event.text == Key.End {
+                        scope3.focus();
+                        SoundFx.play("tab");
+                        root.select-tab("settings");
+                        return accept;
+                    }
+                    if event.text == Key.Return || event.text == " " {
+                        SoundFx.play("tab");
+                        root.select-tab("models");
+                        return accept;
+                    }
+                    return reject;
+                }
+            }
             t0 := TouchArea {
                 mouse-cursor: MouseCursor.pointer;
                 clicked => {
+                    scope0.focus();
                     SoundFx.play("tab");
                     root.select-tab("models");
                 }
@@ -193,9 +241,48 @@ export component NeonTabBar inherits Rectangle {
         Rectangle {
             width: root.tab-w;
             height: 36px;
+            accessible-role: AccessibleRole.tab;
+            accessible-label: "Cache";
+            border-width: scope1.has-focus ? 1.5px : 0px;
+            border-color: Accent.a;
+            scope1 := FocusScope {
+                key-pressed(event) => {
+                    if event.text == Key.RightArrow {
+                        scope2.focus();
+                        SoundFx.play("tab");
+                        root.select-tab("history");
+                        return accept;
+                    }
+                    if event.text == Key.LeftArrow {
+                        scope0.focus();
+                        SoundFx.play("tab");
+                        root.select-tab("models");
+                        return accept;
+                    }
+                    if event.text == Key.Home {
+                        scope0.focus();
+                        SoundFx.play("tab");
+                        root.select-tab("models");
+                        return accept;
+                    }
+                    if event.text == Key.End {
+                        scope3.focus();
+                        SoundFx.play("tab");
+                        root.select-tab("settings");
+                        return accept;
+                    }
+                    if event.text == Key.Return || event.text == " " {
+                        SoundFx.play("tab");
+                        root.select-tab("cache");
+                        return accept;
+                    }
+                    return reject;
+                }
+            }
             t1 := TouchArea {
                 mouse-cursor: MouseCursor.pointer;
                 clicked => {
+                    scope1.focus();
                     SoundFx.play("tab");
                     root.select-tab("cache");
                 }
@@ -227,9 +314,48 @@ export component NeonTabBar inherits Rectangle {
         Rectangle {
             width: root.tab-w;
             height: 36px;
+            accessible-role: AccessibleRole.tab;
+            accessible-label: "History";
+            border-width: scope2.has-focus ? 1.5px : 0px;
+            border-color: Accent.a;
+            scope2 := FocusScope {
+                key-pressed(event) => {
+                    if event.text == Key.RightArrow {
+                        scope3.focus();
+                        SoundFx.play("tab");
+                        root.select-tab("settings");
+                        return accept;
+                    }
+                    if event.text == Key.LeftArrow {
+                        scope1.focus();
+                        SoundFx.play("tab");
+                        root.select-tab("cache");
+                        return accept;
+                    }
+                    if event.text == Key.Home {
+                        scope0.focus();
+                        SoundFx.play("tab");
+                        root.select-tab("models");
+                        return accept;
+                    }
+                    if event.text == Key.End {
+                        scope3.focus();
+                        SoundFx.play("tab");
+                        root.select-tab("settings");
+                        return accept;
+                    }
+                    if event.text == Key.Return || event.text == " " {
+                        SoundFx.play("tab");
+                        root.select-tab("history");
+                        return accept;
+                    }
+                    return reject;
+                }
+            }
             t2 := TouchArea {
                 mouse-cursor: MouseCursor.pointer;
                 clicked => {
+                    scope2.focus();
                     SoundFx.play("tab");
                     root.select-tab("history");
                 }
@@ -261,9 +387,48 @@ export component NeonTabBar inherits Rectangle {
         Rectangle {
             width: root.tab-w;
             height: 36px;
+            accessible-role: AccessibleRole.tab;
+            accessible-label: "Settings";
+            border-width: scope3.has-focus ? 1.5px : 0px;
+            border-color: Accent.a;
+            scope3 := FocusScope {
+                key-pressed(event) => {
+                    if event.text == Key.RightArrow {
+                        scope0.focus();
+                        SoundFx.play("tab");
+                        root.select-tab("models");
+                        return accept;
+                    }
+                    if event.text == Key.LeftArrow {
+                        scope2.focus();
+                        SoundFx.play("tab");
+                        root.select-tab("history");
+                        return accept;
+                    }
+                    if event.text == Key.Home {
+                        scope0.focus();
+                        SoundFx.play("tab");
+                        root.select-tab("models");
+                        return accept;
+                    }
+                    if event.text == Key.End {
+                        scope3.focus();
+                        SoundFx.play("tab");
+                        root.select-tab("settings");
+                        return accept;
+                    }
+                    if event.text == Key.Return || event.text == " " {
+                        SoundFx.play("tab");
+                        root.select-tab("settings");
+                        return accept;
+                    }
+                    return reject;
+                }
+            }
             t3 := TouchArea {
                 mouse-cursor: MouseCursor.pointer;
                 clicked => {
+                    scope3.focus();
                     SoundFx.play("tab");
                     root.select-tab("settings");
                 }
@@ -300,6 +465,15 @@ export component NeonToggle inherits HorizontalLayout {
     in property <bool> enabled: true;
     callback toggled();
 
+    function toggle() {
+        if (!root.enabled) {
+            return;
+        }
+        root.checked = !root.checked;
+        SoundFx.play(root.checked ? "toggle-on" : "toggle-off");
+        root.toggled();
+    }
+
     spacing: Space.s8;
     alignment: start;
     opacity: root.enabled ? 1.0 : 0.45;
@@ -313,9 +487,24 @@ export component NeonToggle inherits HorizontalLayout {
             ? @linear-gradient(135deg, Accent.a 0%, Accent.b 100%)
             : Palette.glass-fill;
         border-width: 1px;
-        border-color: root.checked ? Accent.a : Palette.glass-edge;
+        border-color: root.checked ? Accent.a : toggle-scope.has-focus ? Accent.a : Palette.glass-edge;
         drop-shadow-blur: root.checked ? 12px : 0px;
         drop-shadow-color: root.checked ? Accent.a.with-alpha(0.45) : transparent;
+        accessible-role: AccessibleRole.switch;
+        accessible-label: root.text != "" ? root.text : "Toggle";
+        accessible-checked: root.checked;
+        accessible-enabled: root.enabled;
+
+        toggle-scope := FocusScope {
+            enabled: root.enabled;
+            key-pressed(event) => {
+                if event.text == Key.Return || event.text == " " {
+                    root.toggle();
+                    return accept;
+                }
+                return reject;
+            }
+        }
 
         animate background { duration: Motion.micro; }
 
@@ -338,9 +527,8 @@ export component NeonToggle inherits HorizontalLayout {
             enabled: root.enabled;
             mouse-cursor: root.enabled ? MouseCursor.pointer : MouseCursor.default;
             clicked => {
-                root.checked = !root.checked;
-                SoundFx.play(root.checked ? "toggle-on" : "toggle-off");
-                root.toggled();
+                toggle-scope.focus();
+                root.toggle();
             }
         }
     }
@@ -357,9 +545,8 @@ export component NeonToggle inherits HorizontalLayout {
             enabled: root.enabled;
             mouse-cursor: root.enabled ? MouseCursor.pointer : MouseCursor.default;
             clicked => {
-                root.checked = !root.checked;
-                SoundFx.play(root.checked ? "toggle-on" : "toggle-off");
-                root.toggled();
+                toggle-scope.focus();
+                root.toggle();
             }
         }
     }
@@ -370,15 +557,76 @@ export component NeonSlider inherits Rectangle {
     in property <float> minimum: 0;
     in property <float> maximum: 100;
     in property <float> step: 1;
+    in property <string> label-text: "";
+    in property <bool> enabled: true;
     in-out property <float> value: 50;
     callback changed(float);
 
     private property <float> frac: clamp((root.value - root.minimum) / Math.max(0.0001, root.maximum - root.minimum), 0.0, 1.0);
     private property <bool> dragging: area.pressed;
+    private property <float> keyboard-step: root.step > 0 ? root.step : (root.maximum - root.minimum) / 100.0;
+
+    // Trailing debounce: a drag (or held key) fires many value changes, but
+    // consumers save durably on `changed`, so emit once, ~500ms after the
+    // last change, with the final value. The value itself updates at once.
+    commit-timer := Timer {
+        interval: 500ms;
+        running: false;
+        triggered => { root.changed(root.value); }
+    }
+
+    function schedule_changed() {
+        commit-timer.restart();
+    }
 
     height: 28px;
     min-width: 120px;
     background: transparent;
+    opacity: root.enabled ? 1.0 : 0.45;
+    accessible-role: AccessibleRole.slider;
+    accessible-label: root.label-text != "" ? root.label-text : "Slider";
+    accessible-enabled: root.enabled;
+    accessible-value: "" + root.value;
+    accessible-value-minimum: root.minimum;
+    accessible-value-maximum: root.maximum;
+    accessible-value-step: root.keyboard-step;
+
+    slider-scope := FocusScope {
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if event.text == Key.LeftArrow || event.text == Key.DownArrow {
+                root.value = clamp(root.value - root.keyboard-step, root.minimum, root.maximum);
+                root.schedule_changed();
+                return accept;
+            }
+            if event.text == Key.RightArrow || event.text == Key.UpArrow {
+                root.value = clamp(root.value + root.keyboard-step, root.minimum, root.maximum);
+                root.schedule_changed();
+                return accept;
+            }
+            if event.text == Key.PageDown {
+                root.value = clamp(root.value - 10.0 * root.keyboard-step, root.minimum, root.maximum);
+                root.schedule_changed();
+                return accept;
+            }
+            if event.text == Key.PageUp {
+                root.value = clamp(root.value + 10.0 * root.keyboard-step, root.minimum, root.maximum);
+                root.schedule_changed();
+                return accept;
+            }
+            if event.text == Key.Home {
+                root.value = root.minimum;
+                root.schedule_changed();
+                return accept;
+            }
+            if event.text == Key.End {
+                root.value = root.maximum;
+                root.schedule_changed();
+                return accept;
+            }
+            return reject;
+        }
+    }
 
     // Glass track
     Rectangle {
@@ -431,16 +679,17 @@ export component NeonSlider inherits Rectangle {
         height: 16px;
         border-radius: 8px;
         background: #FFFFFF;
-        border-width: 2px;
+        border-width: slider-scope.has-focus ? 3px : 2px;
         border-color: Accent.a;
         transform-scale: root.dragging && !SoundFx.reduced-motion ? 1.2 : 1.0;
-        drop-shadow-blur: root.dragging ? 14px : 8px;
+        drop-shadow-blur: slider-scope.has-focus ? 14px : root.dragging ? 14px : 8px;
         drop-shadow-color: Accent.a.with-alpha(0.65);
         animate transform-scale { duration: Motion.micro; }
     }
 
     area := TouchArea {
-        mouse-cursor: MouseCursor.pointer;
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? MouseCursor.pointer : MouseCursor.default;
         function update-from-x(mx: length) {
             let ratio = clamp((mx - 8px) / Math.max(1px, root.width - 16px), 0.0, 1.0);
             let raw = root.minimum + ratio * (root.maximum - root.minimum);
@@ -448,7 +697,7 @@ export component NeonSlider inherits Rectangle {
             let clamped = clamp(snapped, root.minimum, root.maximum);
             if (clamped != root.value) {
                 root.value = clamped;
-                root.changed(clamped);
+                root.schedule_changed();
             }
         }
         pointer-event(e) => {
@@ -468,17 +717,53 @@ export component NeonSlider inherits Rectangle {
 export component NeonComboBox inherits Rectangle {
     in property <[string]> model: [];
     in-out property <int> current-index: 0;
+    in property <string> label-text: "";
     in property <bool> enabled: true;
     callback selected(int);
 
     height: 36px;
     min-width: 140px;
-    background: face.has-hover ? Palette.glass-hover : Palette.glass-fill;
+    background: face.has-hover || combo-scope.has-focus ? Palette.glass-hover : Palette.glass-fill;
     border-radius: Palette.r-sm;
     border-width: 1px;
-    border-color: face.has-hover ? Palette.ink-3 : Palette.glass-edge;
+    border-color: combo-scope.has-focus ? Accent.a : face.has-hover ? Palette.ink-3 : Palette.glass-edge;
     opacity: root.enabled ? 1.0 : 0.45;
+    accessible-role: AccessibleRole.combobox;
+    accessible-label: root.label-text != "" ? root.label-text : "Dropdown";
+    accessible-enabled: root.enabled;
+    accessible-value: root.current-index >= 0 && root.current-index < root.model.length ? root.model[root.current-index] : "";
+    accessible-item-count: root.model.length;
+    accessible-item-index: root.current-index;
     animate background { duration: Motion.micro; }
+
+    // Keyboard operation: Up/Down cycle the selection (wrapping), Enter/Space
+    // open the popup, Escape closes it. The popup list itself stays mouse-only
+    // (Slint PopupWindow items have no focus chain) — arrows on the closed
+    // control are the keyboard equivalent.
+    combo-scope := FocusScope {
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if event.text == Key.DownArrow || event.text == Key.UpArrow {
+                if root.model.length > 0 {
+                    root.current-index = event.text == Key.DownArrow
+                        ? Math.mod(root.current-index + 1, root.model.length)
+                        : Math.mod(root.current-index - 1 + root.model.length, root.model.length);
+                    root.selected(root.current-index);
+                }
+                return accept;
+            }
+            if event.text == Key.Return || event.text == " " {
+                SoundFx.play("click");
+                pop.show();
+                return accept;
+            }
+            if event.text == Key.Escape {
+                pop.close();
+                return accept;
+            }
+            return reject;
+        }
+    }
 
     HorizontalLayout {
         padding-left: Space.s12;
@@ -512,6 +797,7 @@ export component NeonComboBox inherits Rectangle {
         enabled: root.enabled;
         mouse-cursor: root.enabled ? MouseCursor.pointer : MouseCursor.default;
         clicked => {
+            combo-scope.focus();
             SoundFx.play("click");
             pop.show();
         }

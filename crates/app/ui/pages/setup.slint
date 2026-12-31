@@ -32,6 +32,7 @@ export component SetupWizardPage inherits Rectangle {
     in property <string> saved-api-model: "";
     in property <bool> api-connected: false;
     in property <string> api-status-text: "Not connected";
+    in property <bool> api-busy: false;
 
     // Step 3: Auto mode
     in-out property <bool> auto-enabled: true;
@@ -194,11 +195,17 @@ export component SetupWizardPage inherits Rectangle {
                         }
 
                         HorizontalLayout {
+                            spacing: Space.s8;
                             alignment: start;
                             NeonButton {
                                 text: "Start";
                                 kind: "primary";
                                 clicked => { root.step = 2; }
+                            }
+                            NeonButton {
+                                text: "Skip for now";
+                                kind: "quiet";
+                                clicked => { root.skip-setup(); }
                             }
                         }
                     }
@@ -298,9 +305,17 @@ export component SetupWizardPage inherits Rectangle {
                                     }
 
                                     NeonComboBox {
-                                        model: ["Gemini", "DeepSeek", "OpenAI", "Claude", "Nemotron", "Grok", "Custom"];
+                                        label-text: "API provider";
+                                        model: ["Gemini", "DeepSeek", "OpenAI", "Claude", "Nemotron", "Grok", "Custom (OpenRouter / etc.)"];
                                         current-index <=> root.api-provider-index;
                                         selected(i) => {
+                                            // Clear a key typed for another provider;
+                                            // an empty field falls back to this
+                                            // provider's own vault key on Connect/Test.
+                                            root.api-key = "";
+                                            if (i != 6) {
+                                                root.api-base-url = "";
+                                            }
                                             if (i == root.saved-api-provider-index) {
                                                 root.api-model = root.saved-api-model;
                                             } else {
@@ -316,7 +331,7 @@ export component SetupWizardPage inherits Rectangle {
                                     }
 
                                     if root.api-provider-index == 6: NeonInput {
-                                        placeholder-text: "Base URL";
+                                        placeholder-text: "Base URL (e.g. https://openrouter.ai/api/v1 or https://freemodel.in/v1)";
                                         text <=> root.api-base-url;
                                     }
 
@@ -330,15 +345,17 @@ export component SetupWizardPage inherits Rectangle {
                                     HorizontalLayout {
                                         spacing: Space.s8;
                                         NeonButton {
-                                            text: "Test connection";
+                                            text: root.api-busy ? "Testing…" : "Test connection";
                                             kind: "secondary";
+                                            enabled: !root.api-busy;
                                             clicked => {
                                                 root.test-api(root.api-provider-index, root.api-base-url, root.api-key, root.api-model);
                                             }
                                         }
                                         NeonButton {
-                                            text: "Connect";
+                                            text: root.api-busy ? "Connecting…" : "Connect";
                                             kind: "primary";
+                                            enabled: !root.api-busy;
                                             clicked => {
                                                 root.connect-api(root.api-provider-index, root.api-base-url, root.api-key, root.api-model);
                                             }
@@ -449,6 +466,7 @@ export component SetupWizardPage inherits Rectangle {
                             }
                             NeonComboBox {
                                 horizontal-stretch: 1;
+                                label-text: "Typing style";
                                 model: ["Plasma wave", "Neon spectrum", "Holo scanline", "Particle stream", "DNA helix", "Glitch bars", "Energy ribbon", "Pulse grid", "Nebula wave", "Cyber sparks"];
                                 current-index <=> root.typing-style;
                             }
@@ -470,6 +488,7 @@ export component SetupWizardPage inherits Rectangle {
                             }
                             NeonComboBox {
                                 horizontal-stretch: 1;
+                                label-text: "Loading style";
                                 model: ["Reactor core", "Quantum orbit", "Hyper-sweep bar", "Holo scanner", "Neon heartbeat", "Aurora flow", "Hex charge", "Warp tunnel", "Prism vortex", "Starlight ring"];
                                 current-index <=> root.loading-style;
                             }
@@ -492,6 +511,7 @@ export component SetupWizardPage inherits Rectangle {
                             }
                             NeonComboBox {
                                 horizontal-stretch: 1;
+                                label-text: "Accent preset";
                                 model: ["Cyber", "Synthwave", "Matrix", "Solar", "Lavender and mint", "Dusk", "Sage"];
                                 current-index <=> root.accent-index;
                             }
@@ -578,12 +598,27 @@ export component SetupWizardPage inherits Rectangle {
                                 padding: Space.s12;
                                 spacing: Space.s4;
                                 Text {
-                                    text: "Shortcuts: Ctrl+Alt+Space (popup) · Ctrl+Alt+Z (undo) · Ctrl+Alt+O (original) · Ctrl+Alt+P (pause app) · Ctrl+Alt+H (pill)";
+                                    text: "Shortcuts: Ctrl+Alt+Space (popup) · Ctrl+Alt+A (auto mode) · Ctrl+Alt+E (switch engine) · Ctrl+Alt+Z (undo) · Ctrl+Alt+O (original) · Ctrl+Alt+P (pause app) · Ctrl+Alt+H (pill). All except Tab can be changed in Settings → Hotkeys.";
                                     font-size: Type.caption;
                                     color: Palette.ink-2;
                                     wrap: word-wrap;
                                 }
                             }
+                        }
+
+                        if !root.engine-ready: Text {
+                            text: "Choose a local model or connect an API on Step 2 before finishing — the Try-it fix needs a ready engine. You can go back and pick one, or Skip for now from Step 2.";
+                            font-family: Palette.font-ui;
+                            font-size: Type.caption;
+                            color: Palette.warn;
+                            wrap: word-wrap;
+                        }
+                        if root.engine-ready && root.try-fixed == "": Text {
+                            text: "Tip: run the fix once to see it work. You can also continue without trying it.";
+                            font-family: Palette.font-ui;
+                            font-size: Type.caption;
+                            color: Palette.ink-2;
+                            wrap: word-wrap;
                         }
 
                         HorizontalLayout {
@@ -597,6 +632,7 @@ export component SetupWizardPage inherits Rectangle {
                             NeonButton {
                                 text: "Next";
                                 kind: "primary";
+                                enabled: root.engine-ready;
                                 clicked => { root.step = 6; }
                             }
                         }
