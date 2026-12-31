@@ -228,6 +228,20 @@ fn build_api_settings(
     })
 }
 
+fn set_api_busy(weak: &Weak<MainWindow>, busy: bool) {
+    let weak = weak.clone();
+    // Intentionally ignore: UI event loop may have already exited during shutdown.
+    let _ = slint::invoke_from_event_loop(move || {
+        if let Some(win) = weak.upgrade() {
+            win.set_api_busy(busy);
+        }
+    });
+}
+
+/// Resolves the key for `provider`: a typed key wins, else that provider's
+/// own vault slot (`handcraft.api.key.{provider}`). Vault slots are
+/// per-provider, so a key stored for one provider is never reused for
+/// another; the UI also clears the typed field when the provider changes.
 fn resolve_api_key(
     state: &AppState,
     provider: handcraft_core::inference::ApiProvider,
@@ -261,6 +275,27 @@ async fn test_api_connection(
 
 /// Tests the typed key (or the saved vault key if empty) and model without saving anything.
 pub async fn handle_test_api(
+    state: Arc<AppState>,
+    weak: Weak<MainWindow>,
+    provider_index: i32,
+    base_url: String,
+    api_key: String,
+    model: String,
+) {
+    set_api_busy(&weak, true);
+    test_api_inner(
+        state,
+        weak.clone(),
+        provider_index,
+        base_url,
+        api_key,
+        model,
+    )
+    .await;
+    set_api_busy(&weak, false);
+}
+
+async fn test_api_inner(
     state: Arc<AppState>,
     weak: Weak<MainWindow>,
     provider_index: i32,
@@ -321,6 +356,27 @@ fn restore_prior_api(
 
 /// Connects an API: checks it, stores the key in the OS vault only, and frees the local model.
 pub async fn handle_connect_api(
+    state: Arc<AppState>,
+    weak: Weak<MainWindow>,
+    provider_index: i32,
+    base_url: String,
+    api_key: String,
+    model: String,
+) {
+    set_api_busy(&weak, true);
+    connect_api_inner(
+        state,
+        weak.clone(),
+        provider_index,
+        base_url,
+        api_key,
+        model,
+    )
+    .await;
+    set_api_busy(&weak, false);
+}
+
+async fn connect_api_inner(
     state: Arc<AppState>,
     weak: Weak<MainWindow>,
     provider_index: i32,

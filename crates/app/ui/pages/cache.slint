@@ -30,6 +30,8 @@ export component CachePage inherits Rectangle {
     callback clear-all-cache();
 
     private property <bool> confirm-clear-open: false;
+    private property <bool> confirm-delete-open: false;
+    private property <int> pending-delete-id: -1;
     private property <bool> entered: false;
 
     Timer {
@@ -167,7 +169,9 @@ export component CachePage inherits Rectangle {
                                     alignment: start;
 
                                     NeonToggle {
-                                        text: "";
+                                        // NeonToggle uses `text` as its
+                                        // accessible-label.
+                                        text: "Mark for deletion";
                                         checked: entry.marked;
                                         toggled => {
                                             root.set-marked(entry.id, self.checked);
@@ -213,7 +217,9 @@ export component CachePage inherits Rectangle {
                                     text: "Delete";
                                     kind: "danger";
                                     clicked => {
-                                        root.delete-entry(entry.id);
+                                        root.pending-delete-id = entry.id;
+                                        root.confirm-delete-open = true;
+                                        confirm-scope.focus();
                                     }
                                 }
                             }
@@ -261,11 +267,12 @@ export component CachePage inherits Rectangle {
     confirm-scope := FocusScope {
         width: 100%;
         height: 100%;
-        enabled: root.confirm-clear-open;
+        enabled: root.confirm-clear-open || root.confirm-delete-open;
 
         key-pressed(event) => {
-            if root.confirm-clear-open && event.text == Key.Escape {
+            if (root.confirm-clear-open || root.confirm-delete-open) && event.text == Key.Escape {
                 root.confirm-clear-open = false;
+                root.confirm-delete-open = false;
                 return accept;
             }
             return reject;
@@ -325,6 +332,65 @@ export component CachePage inherits Rectangle {
                         clicked => {
                             root.confirm-clear-open = false;
                             root.clear-all-cache();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Inline confirm modal for a single entry delete (same as Clear all).
+    if root.confirm-delete-open: Rectangle {
+        width: 100%;
+        height: 100%;
+        background: #0C0A09CC;
+
+        animate opacity { duration: Motion.micro; }
+
+        TouchArea {}
+
+        GlassPanel {
+            width: 360px;
+            active-glow: true;
+
+            VerticalLayout {
+                padding: Space.s16;
+                spacing: Space.s12;
+
+                Text {
+                    text: "Delete this cached entry?";
+                    font-family: Palette.font-ui;
+                    font-size: Type.heading;
+                    font-weight: 600;
+                    color: Palette.ink-1;
+                }
+
+                Text {
+                    text: "This permanently removes this entry from the local cache.";
+                    font-family: Palette.font-ui;
+                    font-size: Type.body;
+                    color: Palette.ink-2;
+                    wrap: word-wrap;
+                }
+
+                HorizontalLayout {
+                    spacing: Space.s8;
+                    alignment: end;
+
+                    NeonButton {
+                        text: "Cancel";
+                        kind: "secondary";
+                        clicked => {
+                            root.confirm-delete-open = false;
+                        }
+                    }
+
+                    NeonButton {
+                        text: "Delete";
+                        kind: "danger";
+                        clicked => {
+                            root.confirm-delete-open = false;
+                            root.delete-entry(root.pending-delete-id);
                         }
                     }
                 }

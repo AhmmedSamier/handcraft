@@ -63,12 +63,11 @@ export component MainWindow inherits Window {
     in-out property <int> history-max-days-index: 0;
     in property <string> storage-usage-text: "Cache 0.0 MB · History 0.0 MB · Limit 30 MB";
     in property <bool> storage-over-limit-warning: false;
-    in-out property <bool> settings-dirty: false;
+    in-out property <bool> api-busy: false;
     in-out property <bool> show-api-consent: false;
     in-out property <string> api-consent-provider: "API";
+    // Settings save immediately on commit; there is no dirty state.
     callback prefs-changed();
-    callback save-prefs();
-    callback discard-prefs();
     callback clean-storage-now();
     callback api-consent-accepted();
     callback toggle-run-on-startup(bool);
@@ -132,6 +131,8 @@ export component MainWindow inherits Window {
     in property <bool> models-show-slow-banner: false;
     in property <string> models-hardware-summary: "Probing hardware...";
     in property <bool> models-speed-test-running: false;
+    in-out property <bool> models-show-override-confirm: false;
+    in-out property <string> models-pending-override-id: "";
     in property <[ModelRowItem]> models-list: [];
     callback refresh-models();
     callback use-recommended-model();
@@ -192,9 +193,6 @@ export component MainWindow inherits Window {
                 active-tab: root.active-tab;
                 window-active: root.window-active;
                 select-tab(tab) => {
-                    if (root.active-tab == "settings" && root.settings-dirty) {
-                        root.save-prefs();
-                    }
                     root.active-tab = tab;
                     if (tab == "models") {
                         root.refresh-models();
@@ -216,6 +214,8 @@ export component MainWindow inherits Window {
             hardware-summary: root.models-hardware-summary;
             speed-test-running: root.models-speed-test-running;
             models: root.models-list;
+            show-override-confirm <=> root.models-show-override-confirm;
+            pending-override-id <=> root.models-pending-override-id;
             refresh-models => { root.refresh-models(); }
             use-recommended => { root.use-recommended-model(); }
             run-speed-test => { root.run-speed-test(); }
@@ -308,10 +308,8 @@ export component MainWindow inherits Window {
             history-max-days-index <=> root.history-max-days-index;
             storage-usage-text: root.storage-usage-text;
             storage-over-limit-warning: root.storage-over-limit-warning;
-            dirty <=> root.settings-dirty;
+            api-busy: root.api-busy;
             prefs-changed() => { root.prefs-changed(); }
-            save-clicked() => { root.save-prefs(); }
-            discard-clicked() => { root.discard-prefs(); }
             clean-storage-now() => { root.clean-storage-now(); }
             toggle-run-on-startup(enabled) => {
                 root.toggle-run-on-startup(enabled);
@@ -369,6 +367,7 @@ export component MainWindow inherits Window {
             saved-api-model: root.saved-api-model;
             api-connected: root.api-connected;
             api-status-text: root.api-status-text;
+            api-busy: root.api-busy;
             auto-enabled <=> root.auto-enabled;
             api-auto-opt-in <=> root.api-auto-opt-in;
             api-all-apps <=> root.api-all-apps;

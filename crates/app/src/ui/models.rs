@@ -122,6 +122,10 @@ pub async fn handle_load_models_page(state: Arc<AppState>, main_weak: Weak<MainW
         });
     }
 
+    // The banner warns that the *active* model is slower than the
+    // recommendation; it only makes sense once a non-recommended
+    // model is active on a below-minimum PC.
+    let show_slow_banner = below_min && !active_id.is_empty() && active_id != rec_id;
     let weak = main_weak.clone();
     // Intentionally ignore: UI may be shutting down.
     let _ = slint::invoke_from_event_loop(move || {
@@ -131,6 +135,7 @@ pub async fn handle_load_models_page(state: Arc<AppState>, main_weak: Weak<MainW
         win.set_models_recommendation_reason(SharedString::from(rec_reason));
         win.set_models_recommended_id(SharedString::from(rec_id));
         win.set_models_below_minimum(below_min);
+        win.set_models_show_slow_banner(show_slow_banner);
         win.set_models_hardware_summary(SharedString::from(hw_summary));
         let model: ModelRc<ModelRowItem> = Rc::new(VecModel::from(rows)).into();
         win.set_models_list(model);
@@ -407,13 +412,53 @@ pub fn push_download_progress(state: &AppState, main_weak: &Weak<MainWindow>) {
     });
 }
 
-/// Activates `model_id` (optionally prompting for override if slow/large).
+/// Whether this PC is below the minimum for every approved model (the
+/// recommendation falls back to the lightest model). Imported models are
+/// not judged here — they have no catalog prediction.
+async fn pc_below_minimum(state: &AppState, model_id: &str) -> bool {
+    if state.catalog.by_id(model_id).is_none() {
+        return false;
+    }
+    let Some(hw) = load_or_probe_hardware(state).await else {
+        return false;
+    };
+    let mem_bw_gbps = measure_bw_or_cached(state).await;
+    let installed = state.models.installed().unwrap_or_default();
+    let approved: Vec<_> = state.catalog.approved().cloned().collect();
+    let profile = HardwareProfile {
+        ram_total_mb: hw.total_ram_mb,
+        cpu_cores: hw.physical_cores,
+        has_avx2: hw.has_avx2,
+        mem_bandwidth_gbps: mem_bw_gbps,
+        measured_at: 0,
+    };
+    recommend_model(&approved, &profile, hw.free_disk_bytes, &installed, &[])
+        .is_some_and(|r| r.below_minimum)
+}
+
+/// Activates `model_id`. On a below-minimum PC an unconfirmed use first
+/// shows the override confirmation in the Models page and activates
+/// nothing; "Use recommended" passes `confirmed_override` (an explicit
+/// choice after seeing the recommendation / slow banner) and the
+/// confirm dialog's "Use anyway" passes it too.
 pub async fn handle_use_model(
     state: Arc<AppState>,
     main_weak: Weak<MainWindow>,
     model_id: String,
-    _confirmed_override: bool,
+    confirmed_override: bool,
 ) {
+    if !confirmed_override && pc_below_minimum(&state, &model_id).await {
+        let pending = model_id.clone();
+        let weak = main_weak.clone();
+        // Intentionally ignore: UI may be shutting down.
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(win) = weak.upgrade() {
+                win.set_models_pending_override_id(SharedString::from(pending));
+                win.set_models_show_override_confirm(true);
+            }
+        });
+        return;
+    }
     if let Err(err) = state.models.set_active(&model_id) {
         // "Use recommended" on a model that is not installed yet: download it first.
         let missing = matches!(err, handcraft_core::models::ModelError::NotFound(_))

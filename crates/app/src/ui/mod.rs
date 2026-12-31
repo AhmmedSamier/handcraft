@@ -330,17 +330,13 @@ pub fn dispatch_command(
             AppCommand::TogglePill => auto::handle_toggle_pill(state, main_weak).await,
             AppCommand::SavePrefs { prefs, report } => {
                 let enabled = prefs.auto_enabled;
+                // Settings save immediately on commit (no dirty state);
+                // `report` only controls the toast on the explicit path.
                 match auto::handle_save_prefs(Arc::clone(&state), *prefs).await {
                     Ok(()) => {
                         auto::push_storage_status(&state, &main_weak);
                         tray_slot.update_auto_enabled(enabled);
                         if report {
-                            let weak = main_weak.clone();
-                            let _ = slint::invoke_from_event_loop(move || {
-                                if let Some(win) = weak.upgrade() {
-                                    win.set_settings_dirty(false);
-                                }
-                            });
                             toast::show_toast(&main_weak, "Settings saved", ToastKind::Success);
                         } else {
                             // Keep the settings page in step with what is
@@ -351,12 +347,6 @@ pub fn dispatch_command(
                     Err(err) => {
                         tracing::warn!(error = %err, "failed to save preferences");
                         if report {
-                            let weak = main_weak.clone();
-                            let _ = slint::invoke_from_event_loop(move || {
-                                if let Some(win) = weak.upgrade() {
-                                    win.set_settings_dirty(true);
-                                }
-                            });
                             toast::show_toast(
                                 &main_weak,
                                 format!("Could not save settings: {err}"),
@@ -804,8 +794,18 @@ pub fn run_gui(
         .flatten()
         .unwrap_or_default();
     let is_update = !stored_done.is_empty() && stored_done != env!("CARGO_PKG_VERSION");
-    let show_setup =
-        after_install || stored_done != env!("CARGO_PKG_VERSION") || !state.readiness().is_ready();
+    // A user who deferred the wizard for this version is not re-onboarded
+    // on every launch while no engine is ready yet; a version change
+    // (or a fresh install) still shows it.
+    let deferred = state
+        .settings
+        .get(setup::SETUP_DEFERRED_KEY)
+        .ok()
+        .flatten()
+        .is_some_and(|v| v == env!("CARGO_PKG_VERSION"));
+    let show_setup = after_install
+        || stored_done != env!("CARGO_PKG_VERSION")
+        || (!state.readiness().is_ready() && !deferred);
 
     if show_setup {
         window.set_active_tab("setup".into());
@@ -889,32 +889,6 @@ fn wire_callbacks(
                     prefs: Box::new(prefs),
                     report: false,
                 });
-            }
-        });
-    }
-    {
-        let rt = Rc::clone(rt);
-        let weak = window.as_weak();
-        let state = Arc::clone(state);
-        window.on_save_prefs(move || {
-            if let Some(win) = weak.upgrade() {
-                let prefs = auto::prefs_from_window(&win, &state.prefs_now());
-                // Dirty flag and success toast are applied by the dispatch
-                // only after the durable write succeeds.
-                rt.send(AppCommand::SavePrefs {
-                    prefs: Box::new(prefs),
-                    report: true,
-                });
-            }
-        });
-    }
-    {
-        let weak = window.as_weak();
-        let state = Arc::clone(state);
-        window.on_discard_prefs(move || {
-            auto::push_prefs(&weak, &state.prefs_now());
-            if let Some(win) = weak.upgrade() {
-                win.set_settings_dirty(false);
             }
         });
     }
@@ -1284,10 +1258,9 @@ fn wire_callbacks(
     }
     {
         let weak_main = window.as_weak();
+        let state = Arc::clone(state);
         window.on_setup_skip(move || {
-            if let Some(win) = weak_main.upgrade() {
-                win.set_active_tab("models".into());
-            }
+            setup::handle_skip_setup(&state, weak_main.clone());
         });
     }
     {
@@ -1312,6 +1285,9 @@ fn wire_callbacks(
         let rt = Rc::clone(rt);
         let weak_main = window.as_weak();
         window.on_use_recommended_model(move || {
+            // Explicit choice from the recommendation panel (whose
+            // below-minimum wording / slow banner is already visible),
+            // so it bypasses the per-model override confirmation.
             if let Some(win) = weak_main.upgrade() {
                 let id = win.get_models_recommended_id().to_string();
                 if !id.is_empty() {

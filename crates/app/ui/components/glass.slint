@@ -103,10 +103,19 @@ export component SpaceBackdrop inherits Rectangle {
 }
 
 // Capsule tab bar with a sliding jelly puck, rotating neon border, pulsing glow, and Path icons.
+// Keyboard: tabs are focusable; Left/Right (wrapping) and Home/End move
+// focus and select, Enter/Space activate the focused tab. Roles are
+// `tab-list` on the bar and `tab` per tab. Slint 1.19.1 has no
+// accessible-selected property, so selection is conveyed by the puck
+// highlight and the tab's own label; keyboard users hear the tab they
+// land on as they arrow through.
 export component NeonTabBar inherits Rectangle {
     in-out property <string> active-tab: "models";
     in property <bool> window-active: true;
     callback select-tab(string);
+
+    accessible-role: AccessibleRole.tab-list;
+    accessible-label: "Main sections";
 
     private property <float> spin: 0.0;
     private property <float> pulse: 0.0;
@@ -159,9 +168,48 @@ export component NeonTabBar inherits Rectangle {
         Rectangle {
             width: root.tab-w;
             height: 36px;
+            accessible-role: AccessibleRole.tab;
+            accessible-label: "Models";
+            border-width: scope0.has-focus ? 1.5px : 0px;
+            border-color: Accent.a;
+            scope0 := FocusScope {
+                key-pressed(event) => {
+                    if event.text == Key.RightArrow {
+                        scope1.focus();
+                        SoundFx.play("tab");
+                        root.select-tab("cache");
+                        return accept;
+                    }
+                    if event.text == Key.LeftArrow {
+                        scope3.focus();
+                        SoundFx.play("tab");
+                        root.select-tab("settings");
+                        return accept;
+                    }
+                    if event.text == Key.Home {
+                        scope0.focus();
+                        SoundFx.play("tab");
+                        root.select-tab("models");
+                        return accept;
+                    }
+                    if event.text == Key.End {
+                        scope3.focus();
+                        SoundFx.play("tab");
+                        root.select-tab("settings");
+                        return accept;
+                    }
+                    if event.text == Key.Return || event.text == " " {
+                        SoundFx.play("tab");
+                        root.select-tab("models");
+                        return accept;
+                    }
+                    return reject;
+                }
+            }
             t0 := TouchArea {
                 mouse-cursor: MouseCursor.pointer;
                 clicked => {
+                    scope0.focus();
                     SoundFx.play("tab");
                     root.select-tab("models");
                 }
@@ -193,9 +241,48 @@ export component NeonTabBar inherits Rectangle {
         Rectangle {
             width: root.tab-w;
             height: 36px;
+            accessible-role: AccessibleRole.tab;
+            accessible-label: "Cache";
+            border-width: scope1.has-focus ? 1.5px : 0px;
+            border-color: Accent.a;
+            scope1 := FocusScope {
+                key-pressed(event) => {
+                    if event.text == Key.RightArrow {
+                        scope2.focus();
+                        SoundFx.play("tab");
+                        root.select-tab("history");
+                        return accept;
+                    }
+                    if event.text == Key.LeftArrow {
+                        scope0.focus();
+                        SoundFx.play("tab");
+                        root.select-tab("models");
+                        return accept;
+                    }
+                    if event.text == Key.Home {
+                        scope0.focus();
+                        SoundFx.play("tab");
+                        root.select-tab("models");
+                        return accept;
+                    }
+                    if event.text == Key.End {
+                        scope3.focus();
+                        SoundFx.play("tab");
+                        root.select-tab("settings");
+                        return accept;
+                    }
+                    if event.text == Key.Return || event.text == " " {
+                        SoundFx.play("tab");
+                        root.select-tab("cache");
+                        return accept;
+                    }
+                    return reject;
+                }
+            }
             t1 := TouchArea {
                 mouse-cursor: MouseCursor.pointer;
                 clicked => {
+                    scope1.focus();
                     SoundFx.play("tab");
                     root.select-tab("cache");
                 }
@@ -227,9 +314,48 @@ export component NeonTabBar inherits Rectangle {
         Rectangle {
             width: root.tab-w;
             height: 36px;
+            accessible-role: AccessibleRole.tab;
+            accessible-label: "History";
+            border-width: scope2.has-focus ? 1.5px : 0px;
+            border-color: Accent.a;
+            scope2 := FocusScope {
+                key-pressed(event) => {
+                    if event.text == Key.RightArrow {
+                        scope3.focus();
+                        SoundFx.play("tab");
+                        root.select-tab("settings");
+                        return accept;
+                    }
+                    if event.text == Key.LeftArrow {
+                        scope1.focus();
+                        SoundFx.play("tab");
+                        root.select-tab("cache");
+                        return accept;
+                    }
+                    if event.text == Key.Home {
+                        scope0.focus();
+                        SoundFx.play("tab");
+                        root.select-tab("models");
+                        return accept;
+                    }
+                    if event.text == Key.End {
+                        scope3.focus();
+                        SoundFx.play("tab");
+                        root.select-tab("settings");
+                        return accept;
+                    }
+                    if event.text == Key.Return || event.text == " " {
+                        SoundFx.play("tab");
+                        root.select-tab("history");
+                        return accept;
+                    }
+                    return reject;
+                }
+            }
             t2 := TouchArea {
                 mouse-cursor: MouseCursor.pointer;
                 clicked => {
+                    scope2.focus();
                     SoundFx.play("tab");
                     root.select-tab("history");
                 }
@@ -261,9 +387,48 @@ export component NeonTabBar inherits Rectangle {
         Rectangle {
             width: root.tab-w;
             height: 36px;
+            accessible-role: AccessibleRole.tab;
+            accessible-label: "Settings";
+            border-width: scope3.has-focus ? 1.5px : 0px;
+            border-color: Accent.a;
+            scope3 := FocusScope {
+                key-pressed(event) => {
+                    if event.text == Key.RightArrow {
+                        scope0.focus();
+                        SoundFx.play("tab");
+                        root.select-tab("models");
+                        return accept;
+                    }
+                    if event.text == Key.LeftArrow {
+                        scope2.focus();
+                        SoundFx.play("tab");
+                        root.select-tab("history");
+                        return accept;
+                    }
+                    if event.text == Key.Home {
+                        scope0.focus();
+                        SoundFx.play("tab");
+                        root.select-tab("models");
+                        return accept;
+                    }
+                    if event.text == Key.End {
+                        scope3.focus();
+                        SoundFx.play("tab");
+                        root.select-tab("settings");
+                        return accept;
+                    }
+                    if event.text == Key.Return || event.text == " " {
+                        SoundFx.play("tab");
+                        root.select-tab("settings");
+                        return accept;
+                    }
+                    return reject;
+                }
+            }
             t3 := TouchArea {
                 mouse-cursor: MouseCursor.pointer;
                 clicked => {
+                    scope3.focus();
                     SoundFx.play("tab");
                     root.select-tab("settings");
                 }

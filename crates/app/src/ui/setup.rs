@@ -12,6 +12,29 @@ use crate::MainWindow;
 use crate::bootstrap::state::AppState;
 use crate::ui::toast::{ToastKind, show_toast};
 
+/// Settings key recording that the user deferred the wizard for `version`.
+/// A deferred wizard does not re-open on every launch (even while no
+/// engine is ready), but a newer version still shows it; the user can
+/// reopen it from Settings → About → Run setup again.
+pub const SETUP_DEFERRED_KEY: &str = "setup.deferred_version";
+
+/// Persists the deferral and leaves the wizard for the Models tab.
+/// Synchronous: settings writes are the same small SQLite writes other
+/// UI callbacks already make inline, and no model load is needed here.
+pub fn handle_skip_setup(state: &AppState, main_weak: Weak<MainWindow>) {
+    if let Err(err) = state
+        .settings
+        .set(SETUP_DEFERRED_KEY, env!("CARGO_PKG_VERSION"))
+    {
+        tracing::warn!(error = %err, "failed to persist setup deferral");
+    }
+    let _ = slint::invoke_from_event_loop(move || {
+        if let Some(win) = main_weak.upgrade() {
+            win.set_active_tab("models".into());
+        }
+    });
+}
+
 /// Extracts the top version section from `CHANGELOG.md` for the "What's new" step.
 pub fn top_changelog_section() -> String {
     let raw = include_str!("../../../../CHANGELOG.md");
@@ -162,6 +185,10 @@ pub async fn handle_finish_setup(
         .set_setup_done_version(env!("CARGO_PKG_VERSION"))
     {
         tracing::warn!(error = %err, "failed to save setup.done_version");
+    }
+    // Finished supersedes any earlier deferral for this version.
+    if let Err(err) = state.settings.delete(SETUP_DEFERRED_KEY) {
+        tracing::warn!(error = %err, "failed to clear setup deferral");
     }
 
     let weak_done = main_weak.clone();
