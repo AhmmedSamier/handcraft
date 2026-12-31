@@ -177,6 +177,10 @@ fn generate_logs_tokens_per_second() {
         "missing tokens-per-second value: {logged}"
     );
     assert!(logged.contains("gpu=false"), "missing gpu flag: {logged}");
+    assert!(
+        logged.contains("outcome"),
+        "missing outcome field: {logged}"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

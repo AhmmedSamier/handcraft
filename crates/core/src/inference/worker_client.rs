@@ -16,7 +16,9 @@ use tokio::sync::{Mutex as AsyncMutex, mpsc, watch};
 use tracing::{debug, info, warn};
 
 use crate::BoxFuture;
-use crate::constant::{TEMPLATE_VERSION, WORKER_IDLE_TIMEOUT};
+use crate::constant::{
+    TEMPLATE_VERSION, WORKER_IDLE_TIMEOUT, WORKER_LOAD_TIMEOUT, WORKER_REQUEST_TIMEOUT,
+};
 use crate::models::download::CommandConfigureHook;
 use crate::prompt::{PromptAction, assemble_prefix};
 
@@ -566,7 +568,18 @@ impl WorkerEngine {
         });
 
         let mut stdout = AsyncBufReader::new(stdout_raw);
-        match read_event_async(&mut stdout).await? {
+        let hello = read_event_async_timeout(&mut stdout, WORKER_REQUEST_TIMEOUT).await;
+        let hello = match hello {
+            Ok(ev) => ev,
+            Err(err) => {
+                if is_worker_timeout(&err) {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                }
+                return Err(err);
+            }
+        };
+        match hello {
             WorkerEvent::Hello { .. } => {}
             WorkerEvent::Error { code, message, .. } => {
                 return Err(InferenceError::WorkerError { code, message });
@@ -590,7 +603,20 @@ impl WorkerEngine {
             },
         )?;
 
-        let (n_ctx_train, peak_rss_bytes, load_ms) = match read_event_async(&mut stdout).await? {
+        // Model loads can legitimately exceed WORKER_REQUEST_TIMEOUT, so
+        // this wait uses the larger WORKER_LOAD_TIMEOUT.
+        let loaded = read_event_async_timeout(&mut stdout, WORKER_LOAD_TIMEOUT).await;
+        let loaded = match loaded {
+            Ok(ev) => ev,
+            Err(err) => {
+                if is_worker_timeout(&err) {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                }
+                return Err(err);
+            }
+        };
+        let (n_ctx_train, peak_rss_bytes, load_ms) = match loaded {
             WorkerEvent::Loaded {
                 load_ms,
                 n_ctx_train,
@@ -712,8 +738,10 @@ impl InferenceEngine for WorkerEngine {
             self.touch_activity();
 
             if let Err(err) = ensure_prefix_registered(proc, req.action).await {
-                if matches!(err, InferenceError::WorkerExited) {
-                    *guard = None;
+                if matches!(err, InferenceError::WorkerExited) || is_worker_timeout(&err) {
+                    if let Some(proc) = guard.take() {
+                        terminate_process(proc).await;
+                    }
                     self.set_cmd_tx(None);
                     self.clear_activity();
                     self.set_status(EngineStatus::Failed(err.to_string()));
@@ -748,8 +776,17 @@ impl InferenceEngine for WorkerEngine {
             let mut done_count = 0usize;
             let mut total_tokens = 0u64;
             let mut total_ms = 0u64;
+            let mut outcome: &'static str = "completed";
+            let mut result: Result<(), InferenceError> = Ok(());
+            // Set when the worker process itself must be killed (timeout or
+            // exit) rather than left running.
+            let mut kill_worker = false;
             while done_count < usize::from(count) {
-                match read_event_async(&mut proc.stdout).await {
+                match read_event_async_timeout(&mut proc.stdout, WORKER_REQUEST_TIMEOUT).await {
+                    // Events for a different request are stale (e.g. a late
+                    // Cancelled/Token from a previous generation): ignore
+                    // them instead of misattributing or ending this request.
+                    Ok(WorkerEvent::Token { id, .. }) if id != request_id => {}
                     Ok(WorkerEvent::Token { id, index, piece }) => {
                         // Intentionally ignore: caller may have dropped the receiver on cancel.
                         let _ = events
@@ -760,6 +797,7 @@ impl InferenceEngine for WorkerEngine {
                             })
                             .await;
                     }
+                    Ok(WorkerEvent::Done { id, .. }) if id != request_id => {}
                     Ok(WorkerEvent::Done {
                         id,
                         index,
@@ -783,58 +821,84 @@ impl InferenceEngine for WorkerEngine {
                             })
                             .await;
                     }
+                    Ok(WorkerEvent::Cancelled { id }) if id != request_id => {}
                     Ok(WorkerEvent::Cancelled { id }) => {
                         // Intentionally ignore: caller may have dropped the receiver.
                         let _ = events
                             .send(InferenceEvent::Cancelled { request_id: id })
                             .await;
+                        outcome = "cancelled";
                         break;
                     }
+                    Ok(WorkerEvent::Error {
+                        id: Some(err_id), ..
+                    }) if err_id != request_id => {}
                     Ok(WorkerEvent::Error { code, message, .. }) => {
-                        self.touch_activity();
-                        self.set_status(EngineStatus::Ready { model_id });
-                        return Err(InferenceError::WorkerError { code, message });
+                        outcome = "error";
+                        result = Err(InferenceError::WorkerError { code, message });
+                        break;
                     }
                     Ok(other) => {
-                        self.touch_activity();
-                        self.set_status(EngineStatus::Ready { model_id });
-                        return Err(InferenceError::Protocol(format!(
+                        outcome = "error";
+                        result = Err(InferenceError::Protocol(format!(
                             "unexpected event during generate: {other:?}"
                         )));
+                        break;
                     }
                     Err(err) => {
-                        if matches!(err, InferenceError::WorkerExited) {
-                            *guard = None;
-                            self.set_cmd_tx(None);
-                            self.clear_activity();
-                            self.set_status(EngineStatus::Failed(err.to_string()));
+                        if is_worker_timeout(&err) {
+                            outcome = "timeout";
+                            kill_worker = true;
+                        } else if matches!(err, InferenceError::WorkerExited) {
+                            outcome = "error";
+                            kill_worker = true;
                         } else {
-                            self.touch_activity();
-                            self.set_status(EngineStatus::Ready { model_id });
+                            outcome = "error";
                         }
-                        return Err(err);
+                        result = Err(err);
+                        break;
                     }
                 }
             }
 
-            if total_ms > 0 {
-                let tok_s = total_tokens as f64 * 1000.0 / total_ms as f64;
-                info!(
-                    model_id = %model_id,
-                    request_id,
-                    action,
-                    suggestions = done_count,
-                    tokens = total_tokens,
-                    ms = total_ms,
-                    tok_s = format!("{tok_s:.1}"),
-                    gpu = gpu_worker,
-                    "local inference throughput"
-                );
-            }
+            // Single logging exit path: success, cancelled, error, and
+            // zero-duration requests are all logged with an outcome.
+            let tok_s = if total_ms > 0 {
+                total_tokens as f64 * 1000.0 / total_ms as f64
+            } else {
+                0.0
+            };
+            info!(
+                model_id = %model_id,
+                request_id,
+                action,
+                suggestions = done_count,
+                tokens = total_tokens,
+                ms = total_ms,
+                tok_s = format!("{tok_s:.1}"),
+                gpu = gpu_worker,
+                outcome,
+                "local inference throughput"
+            );
 
-            self.touch_activity();
-            self.set_status(EngineStatus::Ready { model_id });
-            Ok(())
+            if kill_worker {
+                if let Some(proc) = guard.take() {
+                    terminate_process(proc).await;
+                }
+                self.set_cmd_tx(None);
+                self.clear_activity();
+                self.set_status(EngineStatus::Failed(
+                    result
+                        .as_ref()
+                        .err()
+                        .map(ToString::to_string)
+                        .unwrap_or_default(),
+                ));
+            } else {
+                self.touch_activity();
+                self.set_status(EngineStatus::Ready { model_id });
+            }
+            result
         })
     }
 
@@ -875,8 +939,10 @@ impl InferenceEngine for WorkerEngine {
             self.touch_activity();
 
             if let Err(err) = ensure_prefix_registered(proc, req.action).await {
-                if matches!(err, InferenceError::WorkerExited) {
-                    *guard = None;
+                if matches!(err, InferenceError::WorkerExited) || is_worker_timeout(&err) {
+                    if let Some(proc) = guard.take() {
+                        terminate_process(proc).await;
+                    }
                     self.set_cmd_tx(None);
                     self.clear_activity();
                     self.set_status(EngineStatus::Failed(err.to_string()));
@@ -902,37 +968,40 @@ impl InferenceEngine for WorkerEngine {
                 return Err(err);
             }
 
-            let result = match read_event_async(&mut proc.stdout).await {
-                Ok(WorkerEvent::BenchResult {
-                    prefill_tokens,
-                    prefill_ms,
-                    decode_tokens,
-                    decode_ms,
-                    peak_rss_bytes,
-                }) => Ok(BenchResult {
-                    prefill_tokens,
-                    prefill_ms,
-                    decode_tokens,
-                    decode_ms,
-                    peak_rss_bytes,
-                }),
-                Ok(WorkerEvent::Error { code, message, .. }) => {
-                    Err(InferenceError::WorkerError { code, message })
-                }
-                Ok(other) => Err(InferenceError::Protocol(format!(
-                    "expected bench_result event, got {other:?}"
-                ))),
-                Err(err) => {
-                    if matches!(err, InferenceError::WorkerExited) {
-                        *guard = None;
-                        self.set_cmd_tx(None);
-                        self.clear_activity();
-                        self.set_status(EngineStatus::Failed(err.to_string()));
-                        return Err(err);
+            let result =
+                match read_event_async_timeout(&mut proc.stdout, WORKER_REQUEST_TIMEOUT).await {
+                    Ok(WorkerEvent::BenchResult {
+                        prefill_tokens,
+                        prefill_ms,
+                        decode_tokens,
+                        decode_ms,
+                        peak_rss_bytes,
+                    }) => Ok(BenchResult {
+                        prefill_tokens,
+                        prefill_ms,
+                        decode_tokens,
+                        decode_ms,
+                        peak_rss_bytes,
+                    }),
+                    Ok(WorkerEvent::Error { code, message, .. }) => {
+                        Err(InferenceError::WorkerError { code, message })
                     }
-                    Err(err)
-                }
-            };
+                    Ok(other) => Err(InferenceError::Protocol(format!(
+                        "expected bench_result event, got {other:?}"
+                    ))),
+                    Err(err) => {
+                        if matches!(err, InferenceError::WorkerExited) || is_worker_timeout(&err) {
+                            if let Some(proc) = guard.take() {
+                                terminate_process(proc).await;
+                            }
+                            self.set_cmd_tx(None);
+                            self.clear_activity();
+                            self.set_status(EngineStatus::Failed(err.to_string()));
+                            return Err(err);
+                        }
+                        Err(err)
+                    }
+                };
 
             self.touch_activity();
             self.set_status(EngineStatus::Ready { model_id });
@@ -964,7 +1033,7 @@ async fn ensure_prefix_registered(
         },
     )?;
 
-    match read_event_async(&mut proc.stdout).await? {
+    match read_event_async_timeout(&mut proc.stdout, WORKER_REQUEST_TIMEOUT).await? {
         WorkerEvent::PrefixReady { .. } => {
             proc.registered_prefixes.insert(action);
             Ok(())
@@ -1009,6 +1078,39 @@ fn send_cmd(
     cmd: WorkerCommand,
 ) -> Result<(), InferenceError> {
     tx.send(cmd).map_err(|_| InferenceError::WorkerExited)
+}
+
+fn worker_timeout_error(timeout: Duration) -> InferenceError {
+    InferenceError::Protocol(format!(
+        "worker timeout after {timeout:?} waiting for event"
+    ))
+}
+
+fn is_worker_timeout(err: &InferenceError) -> bool {
+    matches!(err, InferenceError::Protocol(msg) if msg.starts_with("worker timeout after"))
+}
+
+async fn with_timeout<U>(
+    timeout: Duration,
+    fut: impl std::future::Future<Output = Result<U, InferenceError>>,
+) -> Result<U, InferenceError> {
+    match tokio::time::timeout(timeout, fut).await {
+        Ok(value) => value,
+        Err(_) => Err(worker_timeout_error(timeout)),
+    }
+}
+
+async fn read_event_async_timeout(
+    reader: &mut AsyncBufReader<AsyncChildStdout>,
+    timeout: Duration,
+) -> Result<WorkerEvent, InferenceError> {
+    with_timeout(timeout, read_event_async(reader)).await
+}
+
+async fn terminate_process(mut proc: WorkerProcess) {
+    // Intentionally ignore: the process may already have exited.
+    let _ = proc.child.kill().await;
+    let _ = proc.child.wait().await;
 }
 
 async fn read_event_async(
@@ -1240,6 +1342,13 @@ impl WorkerClient {
         let mut done_events = Vec::with_capacity(usize::from(count));
         while done_events.len() < usize::from(count) {
             match read_event(&mut self.stdout)? {
+                // Ignore stale events carrying a different request id.
+                WorkerEvent::Token { id: other, .. } if other != id => {}
+                WorkerEvent::Done { id: other, .. } if other != id => {}
+                WorkerEvent::Cancelled { id: other } if other != id => {}
+                WorkerEvent::Error {
+                    id: Some(other), ..
+                } if other != id => {}
                 ev @ WorkerEvent::Done { .. } => done_events.push(ev),
                 WorkerEvent::Token { .. } => {}
                 WorkerEvent::Cancelled { .. } => break,
@@ -1506,6 +1615,28 @@ mod tests {
         assert!(!tmp.exists());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn with_timeout_expires_and_recognizes_timeout_error() {
+        let err = with_timeout(
+            Duration::from_secs(5),
+            std::future::pending::<Result<i32, InferenceError>>(),
+        )
+        .await
+        .expect_err("pending future should time out");
+        assert!(
+            is_worker_timeout(&err),
+            "expected timeout error, got {err:?}"
+        );
+        assert!(matches!(
+            with_timeout(Duration::from_secs(5), async {
+                Ok::<i32, InferenceError>(42)
+            })
+            .await,
+            Ok(42)
+        ));
+        assert!(!is_worker_timeout(&InferenceError::WorkerExited));
     }
 
     #[tokio::test(start_paused = true)]

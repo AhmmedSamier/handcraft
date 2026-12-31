@@ -25,7 +25,13 @@ use crate::snapshot::{
     PrefixEntry, RequestState, SnapshotStore, capture_seq0, decode_last_token, restore_seq0,
 };
 
-const PREFILL_CHUNK: usize = 32;
+/// Prefill decode chunk size for a given `n_batch`: batches are capped at the
+/// context's `n_batch` (the same value used for `LlamaContextParams`), so a
+/// large prompt is decoded in `n_batch`-sized batches rather than a fixed
+/// small chunk. Cancel is checked between chunks. Clamped to at least 1.
+fn prefill_chunk_size(n_batch: u32) -> usize {
+    usize::try_from(n_batch).unwrap_or(1).max(1)
+}
 
 /// Context tuning knobs read from environment variables at load time (step-4 perf
 /// experiments; see HANDOVER.md). Defaults are the measured best configuration:
@@ -34,7 +40,8 @@ const PREFILL_CHUNK: usize = 32;
 /// flash attention left on its default policy (it fixed long-prompt prefill too, but
 /// cost +0.8 s load for no extra gain over `n_batch` 2048).
 ///
-/// - `HC_N_BATCH`: prompt batch size (default 2048).
+/// - `HC_N_BATCH`: prompt batch size (default 2048); also the prefill decode
+///   chunk size, so batching matches the context limit.
 /// - `HC_KV_TYPE`: KV cache type — `f16` (default), `q8_0`, `q4_0`, or `q4_1`.
 /// - `HC_FLASH_ATTN`: `1`/`on`/`true` force-enables flash attention.
 struct PerfTuning {
@@ -89,6 +96,7 @@ fn spawn_stdin_reader<R: BufRead + Send + 'static>(
     mut stdin: R,
     cancel_flag: Arc<AtomicBool>,
     active_gen: Arc<Mutex<Option<u64>>>,
+    prefix_active: Arc<AtomicBool>,
 ) -> mpsc::Receiver<Result<WorkerCommand, String>> {
     let (tx, rx) = mpsc::channel();
     thread::Builder::new()
@@ -97,10 +105,16 @@ fn spawn_stdin_reader<R: BufRead + Send + 'static>(
             loop {
                 match read_command(&mut stdin) {
                     Ok(Some(WorkerCommand::Cancel { id })) => {
+                        // A cancel for the active generation, or any cancel
+                        // while a prefix prefill is in progress (prefixes carry
+                        // no request id), only sets the flag: the in-progress
+                        // path observes it between chunks and reports the
+                        // cancellation itself. Stale/idle cancels are queued
+                        // so the command loop can drop them without emitting.
                         let matches_active = {
                             let guard = lock_unpoisoned(&active_gen);
                             *guard == Some(id)
-                        };
+                        } || prefix_active.load(Ordering::Acquire);
                         if matches_active {
                             cancel_flag.store(true, Ordering::Release);
                         } else if tx.send(Ok(WorkerCommand::Cancel { id })).is_err() {
@@ -149,7 +163,13 @@ pub fn run_session<R: BufRead + Send + 'static>(
 ) -> Result<(), String> {
     let cancel_flag = Arc::new(AtomicBool::new(false));
     let active_gen = Arc::new(Mutex::new(None::<u64>));
-    let cmd_rx = spawn_stdin_reader(stdin, Arc::clone(&cancel_flag), Arc::clone(&active_gen));
+    let prefix_active = Arc::new(AtomicBool::new(false));
+    let cmd_rx = spawn_stdin_reader(
+        stdin,
+        Arc::clone(&cancel_flag),
+        Arc::clone(&active_gen),
+        Arc::clone(&prefix_active),
+    );
     let mut pending_cmd: Option<WorkerCommand> = None;
 
     loop {
@@ -245,6 +265,8 @@ pub fn run_session<R: BufRead + Send + 'static>(
                     &cmd_rx,
                     &cancel_flag,
                     &active_gen,
+                    &prefix_active,
+                    prefill_chunk_size(tuning.n_batch),
                     stdout,
                 )? {
                     LoopControl::Reload(next_load) => {
@@ -267,6 +289,7 @@ pub fn run_session<R: BufRead + Send + 'static>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_loaded_loop(
     model: &LlamaModel,
     ctx: &mut LlamaContext<'_>,
@@ -274,6 +297,8 @@ fn run_loaded_loop(
     cmd_rx: &mpsc::Receiver<Result<WorkerCommand, String>>,
     cancel_flag: &AtomicBool,
     active_gen: &Mutex<Option<u64>>,
+    prefix_active: &AtomicBool,
+    chunk_size: usize,
     stdout: &mut impl Write,
 ) -> Result<LoopControl, String> {
     let mut snapshots = SnapshotStore::default();
@@ -292,6 +317,11 @@ fn run_loaded_loop(
                 file_id,
                 text_segments,
             } => {
+                // Mark prefix work in progress so the stdin reader routes a
+                // cancel to the flag (checked between decode chunks) instead
+                // of queueing a spurious Cancelled.
+                prefix_active.store(true, Ordering::Release);
+                cancel_flag.store(false, Ordering::Release);
                 let start = Instant::now();
                 let tokens = tokenize_segments(model, &text_segments);
                 let file_path = prefix_dir.and_then(|dir| prefix_file_path(dir, &file_id));
@@ -303,16 +333,32 @@ fn run_loaded_loop(
 
                 if !from_file {
                     ctx.clear_kv_cache();
-                    if let Err(err) = decode_tokens(ctx, &tokens, 0, false, None) {
-                        emit(
-                            stdout,
-                            &WorkerEvent::Error {
-                                id: None,
-                                code: "prefix_decode_failed".to_string(),
-                                message: err,
-                            },
-                        )?;
-                        continue;
+                    match decode_tokens(ctx, &tokens, 0, false, Some(cancel_flag), chunk_size) {
+                        Ok(DecodeOutcome::Cancelled) => {
+                            prefix_active.store(false, Ordering::Release);
+                            emit(
+                                stdout,
+                                &WorkerEvent::Error {
+                                    id: None,
+                                    code: "prefix_cancelled".to_string(),
+                                    message: "prefix prefill cancelled".to_string(),
+                                },
+                            )?;
+                            continue;
+                        }
+                        Ok(DecodeOutcome::Completed) => {}
+                        Err(err) => {
+                            prefix_active.store(false, Ordering::Release);
+                            emit(
+                                stdout,
+                                &WorkerEvent::Error {
+                                    id: None,
+                                    code: "prefix_decode_failed".to_string(),
+                                    message: err,
+                                },
+                            )?;
+                            continue;
+                        }
                     }
                     if let Some(ref path) = file_path
                         && let Err(err) = save_prefix_file(ctx, path, &tokens)
@@ -320,6 +366,7 @@ fn run_loaded_loop(
                         eprintln!("prefix_file save failed: {err}");
                     }
                 }
+                prefix_active.store(false, Ordering::Release);
 
                 let state = match capture_seq0(ctx) {
                     Ok(s) => s,
@@ -396,6 +443,7 @@ fn run_loaded_loop(
                     &stop,
                     &sampling,
                     cancel_flag,
+                    chunk_size,
                     stdout,
                 );
                 *lock_unpoisoned(active_gen) = None;
@@ -418,7 +466,14 @@ fn run_loaded_loop(
                 }
             }
             WorkerCommand::Cancel { id } => {
-                emit(stdout, &WorkerEvent::Cancelled { id })?;
+                // Only a cancel for the currently active generation may be
+                // reported; stale/idle cancels are dropped so they cannot
+                // desynchronize a later request. (Active cancels normally
+                // reach the flag via the stdin reader and are reported by
+                // the generation path itself.)
+                if lock_unpoisoned(active_gen).as_ref() == Some(&id) {
+                    emit(stdout, &WorkerEvent::Cancelled { id })?;
+                }
             }
             WorkerCommand::Bench {
                 prefix_key,
@@ -437,8 +492,15 @@ fn run_loaded_loop(
                     continue;
                 };
 
-                if let Err(err) = handle_bench(model, ctx, entry, &segments, decode_tokens, stdout)
-                {
+                if let Err(err) = handle_bench(
+                    model,
+                    ctx,
+                    entry,
+                    &segments,
+                    decode_tokens,
+                    chunk_size,
+                    stdout,
+                ) {
                     emit(
                         stdout,
                         &WorkerEvent::Error {
@@ -469,6 +531,7 @@ fn handle_generate(
     stop: &[String],
     sampling: &SamplingConfig,
     cancel: &AtomicBool,
+    chunk_size: usize,
     stdout: &mut impl Write,
 ) -> Result<bool, String> {
     if cancel.load(Ordering::Acquire) {
@@ -492,7 +555,7 @@ fn handle_generate(
             .unwrap_or((&[], None));
 
         if matches!(
-            decode_tokens(ctx, head_tokens, pos_base, false, Some(cancel))?,
+            decode_tokens(ctx, head_tokens, pos_base, false, Some(cancel), chunk_size)?,
             DecodeOutcome::Cancelled
         ) {
             return Ok(false);
@@ -636,10 +699,12 @@ fn decode_tokens(
     start_pos: i32,
     logits_last: bool,
     cancel: Option<&AtomicBool>,
+    chunk_size: usize,
 ) -> Result<DecodeOutcome, String> {
     if tokens.is_empty() {
         return Ok(DecodeOutcome::Completed);
     }
+    let chunk_size = chunk_size.max(1);
 
     let mut pos = start_pos;
     let total = tokens.len();
@@ -650,7 +715,7 @@ fn decode_tokens(
             return Ok(DecodeOutcome::Cancelled);
         }
 
-        let end = (offset + PREFILL_CHUNK).min(total);
+        let end = (offset + chunk_size).min(total);
         let chunk = &tokens[offset..end];
         let mut batch = LlamaBatch::new(chunk.len(), 1);
         for (i, &tok) in chunk.iter().enumerate() {
@@ -674,6 +739,7 @@ fn handle_bench(
     prefix: &PrefixEntry,
     segments: &[TextSegment],
     decode_tokens_target: u32,
+    chunk_size: usize,
     stdout: &mut impl Write,
 ) -> Result<(), String> {
     ctx.clear_kv_cache();
@@ -684,7 +750,7 @@ fn handle_bench(
     let pos_base = i32::try_from(prefix.tokens).map_err(|_| "prefix too long".to_string())?;
 
     let prefill_start = Instant::now();
-    decode_tokens(ctx, &req_tokens, pos_base, true, None)?;
+    decode_tokens(ctx, &req_tokens, pos_base, true, None, chunk_size)?;
     let prefill_ms = prefill_start.elapsed().as_millis() as u64;
 
     let start_pos = pos_base + i32::try_from(req_tokens.len()).unwrap_or(0);
@@ -795,6 +861,65 @@ mod tests {
             Some(5)
         );
         assert_eq!(find_first_stop("abc<|im_end|>", &stops), Some(3));
+    }
+
+    #[test]
+    fn prefill_chunk_size_follows_n_batch() {
+        assert_eq!(prefill_chunk_size(2048), 2048);
+        assert_eq!(prefill_chunk_size(32), 32);
+        assert_eq!(prefill_chunk_size(0), 1);
+    }
+
+    #[test]
+    fn stdin_reader_sets_flag_for_active_cancel_but_queues_stale() {
+        use std::time::Duration;
+
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let active_gen = Arc::new(Mutex::new(Some(7u64)));
+        let prefix_active = Arc::new(AtomicBool::new(false));
+        let input = "{\"type\":\"cancel\",\"id\":7}\n{\"type\":\"cancel\",\"id\":99}\n{\"type\":\"shutdown\"}\n";
+        let rx = spawn_stdin_reader(
+            Cursor::new(input),
+            Arc::clone(&cancel_flag),
+            Arc::clone(&active_gen),
+            prefix_active,
+        );
+        // Receiving the queued stale cancel implies the earlier active
+        // cancel was already processed.
+        let queued = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("stale cancel should be queued");
+        assert!(matches!(queued, Ok(WorkerCommand::Cancel { id: 99 })));
+        assert!(
+            cancel_flag.load(Ordering::Acquire),
+            "active cancel should set the flag"
+        );
+    }
+
+    #[test]
+    fn stdin_reader_sets_flag_for_cancel_during_prefix() {
+        use std::time::Duration;
+
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let active_gen = Arc::new(Mutex::new(None::<u64>));
+        let prefix_active = Arc::new(AtomicBool::new(true));
+        let input = "{\"type\":\"cancel\",\"id\":42}\n{\"type\":\"shutdown\"}\n";
+        let rx = spawn_stdin_reader(
+            Cursor::new(input),
+            Arc::clone(&cancel_flag),
+            active_gen,
+            prefix_active,
+        );
+        // No cancel is forwarded; only the shutdown follows. Receiving it
+        // implies the earlier prefix cancel was already processed.
+        let queued = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("shutdown should be queued");
+        assert!(matches!(queued, Ok(WorkerCommand::Shutdown)));
+        assert!(
+            cancel_flag.load(Ordering::Acquire),
+            "cancel during prefix should set the flag"
+        );
     }
 
     #[test]

@@ -16,11 +16,17 @@ const FIRST_RUN_DONE_KEY: &str = "first_run_done";
 pub async fn handle_load_settings(state: Arc<AppState>, weak: Weak<MainWindow>) {
     match state.settings.get(FIRST_RUN_DONE_KEY) {
         Ok(None) => {
-            if let Err(err) = state.autostart.set_enabled(true) {
-                tracing::warn!(error = %err, "failed to enable autostart on first run");
-            }
-            if let Err(err) = state.settings.set(FIRST_RUN_DONE_KEY, "1") {
-                tracing::warn!(error = %err, "failed to persist first_run_done flag");
+            // Mark first-run done only after autostart succeeds; otherwise
+            // a transient failure would suppress the retry forever.
+            match state.autostart.set_enabled(true) {
+                Ok(()) => {
+                    if let Err(err) = state.settings.set(FIRST_RUN_DONE_KEY, "1") {
+                        tracing::warn!(error = %err, "failed to persist first_run_done flag");
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "failed to enable autostart on first run");
+                }
             }
         }
         Ok(Some(_)) => {}
@@ -281,6 +287,38 @@ pub async fn handle_test_api(
     set_api_status(&weak, text, false);
 }
 
+/// Best-effort rollback after a failed connect: restore the previously
+/// stored API settings/key (when they existed) and the prior engine choice,
+/// so a half-written connect does not leave new credentials active.
+fn restore_prior_api(
+    state: &AppState,
+    prior_api: Option<handcraft_core::engine_config::ApiSettings>,
+    prior_key: Option<handcraft_core::secret_vault::Zeroizing<String>>,
+    prior_choice: handcraft_core::engine_config::EngineChoice,
+) {
+    match (prior_api, prior_key) {
+        (Some(api), Some(key)) => {
+            if let Err(err) = state.engine_cfg.save_api(&api, key.as_str()) {
+                tracing::warn!(error = %err, "failed to restore prior api settings");
+            }
+        }
+        (None, _) => {
+            // No API was stored before: drop whatever the failed connect wrote.
+            if let Err(err) = state.engine_cfg.clear_api() {
+                tracing::warn!(error = %err, "failed to clear api settings on rollback");
+            }
+        }
+        (Some(_), None) => {
+            // Prior settings existed but the key could not be read, so the
+            // credentials cannot be restored; only the choice is restored.
+            tracing::warn!("prior api key unreadable; restoring choice only");
+        }
+    }
+    if let Err(err) = state.engine_cfg.set_choice(prior_choice) {
+        tracing::warn!(error = %err, "failed to restore prior engine choice");
+    }
+}
+
 /// Connects an API: checks it, stores the key in the OS vault only, and frees the local model.
 pub async fn handle_connect_api(
     state: Arc<AppState>,
@@ -307,13 +345,29 @@ pub async fn handle_connect_api(
         set_api_status(&weak, format!("Not connected: {err}"), false);
         return;
     }
+    // Snapshot prior state so a persistence failure after the first write
+    // can be rolled back and the engine is never applied for a choice that
+    // was not persisted.
+    let prior_choice = state.engine_cfg.choice().unwrap_or(EngineChoice::Local);
+    let prior_api = state.engine_cfg.api_settings().ok().flatten();
+    let prior_key = prior_api
+        .as_ref()
+        .and_then(|a| state.engine_cfg.api_key(a.provider).ok().flatten());
     if let Err(err) = state.engine_cfg.save_api(&api, key.as_str()) {
         tracing::warn!(error = %err, "failed to store api settings");
+        restore_prior_api(&state, prior_api, prior_key, prior_choice);
         set_api_status(&weak, format!("Could not store the key: {err}"), false);
+        show_toast(&weak, "Could not store the API key.", ToastKind::Error);
+        push_api_state(&state, &weak);
         return;
     }
     if let Err(err) = state.engine_cfg.set_choice(EngineChoice::Api) {
         tracing::warn!(error = %err, "failed to store engine choice");
+        restore_prior_api(&state, prior_api, prior_key, prior_choice);
+        set_api_status(&weak, format!("Could not switch to the API: {err}"), false);
+        show_toast(&weak, "Could not switch to the API.", ToastKind::Error);
+        push_api_state(&state, &weak);
+        return;
     }
     state.apply_engine_choice().await;
     if let Some(auto) = state.auto.get() {
@@ -436,6 +490,12 @@ pub async fn handle_update_model(
 pub async fn handle_disconnect_api(state: Arc<AppState>, weak: Weak<MainWindow>) {
     if let Err(err) = state.engine_cfg.clear_api() {
         tracing::warn!(error = %err, "failed to clear api settings");
+        set_api_status(&weak, format!("Could not disconnect: {err}"), false);
+        show_toast(&weak, "Could not disconnect the API.", ToastKind::Error);
+        // Reflect the still-stored state; do not apply the local engine or
+        // claim success for a disconnect that did not persist.
+        push_api_state(&state, &weak);
+        return;
     }
     state.apply_engine_choice().await;
     if let Some(auto) = state.auto.get() {

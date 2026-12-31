@@ -23,6 +23,29 @@ const INDEX_WARM_DELAY: Duration = Duration::from_secs(15);
 /// Gap in physical pixels between the text anchor and the popup window.
 pub const POPUP_ANCHOR_GAP_PX: i32 = 8;
 
+/// Scales a logical popup size to physical pixels for the given DPI factor.
+pub fn scale_popup_size(logical: Size, scale: f32) -> Size {
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    Size {
+        width: ((logical.width as f32 * scale).round() as i32).max(1),
+        height: ((logical.height as f32 * scale).round() as i32).max(1),
+    }
+}
+
+/// Physical popup size for `logical`, using the live popup window's scale
+/// factor (falls back to 1.0 when the window is gone).
+fn physical_popup_size(popup_weak: &Weak<PopupWindow>, logical: Size) -> Size {
+    let scale = popup_weak
+        .upgrade()
+        .map(|win| win.window().scale_factor())
+        .unwrap_or(1.0);
+    scale_popup_size(logical, scale)
+}
+
 /// 2D point in physical screen pixels (may be negative on secondary monitors).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Point {
@@ -276,6 +299,10 @@ pub async fn handle_warm_startup(state: Arc<AppState>, start_in_tray: bool) {
 /// opens the popup near the anchor, and starts auto-Fix.
 pub async fn handle_hotkey_pressed(state: Arc<AppState>, popup_weak: Weak<PopupWindow>) {
     let trigger_start = Instant::now();
+    // Claim a new generation: any older run still awaiting capture or a
+    // model load must discard its completion instead of overwriting this
+    // run's session/display.
+    let generation = state.next_popup_generation();
 
     // Cancel any previous assist request and hide the popup immediately.
     cancel_active_request(&state);
@@ -303,10 +330,15 @@ pub async fn handle_hotkey_pressed(state: Arc<AppState>, popup_weak: Weak<PopupW
         Ok(res) => res,
         Err(err) => {
             tracing::error!(error = %err, "capture task panicked");
-            show_error_popup(&popup_weak, "Text capture failed unexpectedly.");
+            if state.popup_generation_is_current(generation) {
+                show_error_popup(&popup_weak, "Text capture failed unexpectedly.");
+            }
             return;
         }
     };
+    if !state.popup_generation_is_current(generation) {
+        return;
+    }
 
     let captured = match capture_res {
         Ok(captured) => captured,
@@ -332,10 +364,13 @@ pub async fn handle_hotkey_pressed(state: Arc<AppState>, popup_weak: Weak<PopupW
     let work_area = work_area_for_point(anchor);
     let pos = place_popup(
         anchor,
-        Size {
-            width: 440,
-            height: 340,
-        },
+        physical_popup_size(
+            &popup_weak,
+            Size {
+                width: 440,
+                height: 340,
+            },
+        ),
         work_area,
     );
 
@@ -385,6 +420,9 @@ pub async fn handle_hotkey_pressed(state: Arc<AppState>, popup_weak: Weak<PopupW
         skip_language_gate: state.readiness().is_cloud(),
     };
 
+    if !state.popup_generation_is_current(generation) {
+        return;
+    }
     {
         let mut guard = match state.popup_session.lock() {
             Ok(g) => g,
@@ -413,7 +451,12 @@ pub async fn handle_hotkey_pressed(state: Arc<AppState>, popup_weak: Weak<PopupW
         return;
     }
 
-    if let Ok(Some(Err(err))) = load_task.await {
+    let load_result = load_task.await;
+    // A newer hotkey press superseded this run while the model loaded.
+    if !state.popup_generation_is_current(generation) {
+        return;
+    }
+    if let Ok(Some(Err(err))) = load_result {
         tracing::warn!(error = %err, "model load failed during hotkey");
         view.status = PopupStatus::Error;
         view.error_message = err.to_string();
@@ -443,6 +486,7 @@ pub async fn handle_hotkey_pressed(state: Arc<AppState>, popup_weak: Weak<PopupW
         over_llm_limit,
         false,
         trigger_start,
+        generation,
     )
     .await;
 }
@@ -533,6 +577,7 @@ pub async fn handle_more_suggestions(state: Arc<AppState>, popup_weak: Weak<Popu
         }
     }
 
+    let generation = state.current_popup_generation();
     stream_assist_events(
         state,
         popup_weak,
@@ -542,6 +587,7 @@ pub async fn handle_more_suggestions(state: Arc<AppState>, popup_weak: Weak<Popu
         false,
         true,
         trigger_start,
+        generation,
     )
     .await;
 }
@@ -628,6 +674,7 @@ async fn start_followup_assist(
         }
     }
 
+    let generation = state.current_popup_generation();
     stream_assist_events(
         state,
         popup_weak,
@@ -637,6 +684,7 @@ async fn start_followup_assist(
         false,
         false,
         trigger_start,
+        generation,
     )
     .await;
 }
@@ -651,6 +699,7 @@ async fn stream_assist_events(
     over_llm_limit: bool,
     append_cache: bool,
     trigger_start: Instant,
+    generation: u64,
 ) {
     let mut v = initial_view;
     let mut first_token_logged = false;
@@ -666,6 +715,9 @@ async fn stream_assist_events(
     }
 
     while let Some(event) = rx.recv().await {
+        if !state.popup_generation_is_current(generation) {
+            break;
+        }
         {
             let guard = match state.popup_session.lock() {
                 Ok(g) => g,
@@ -942,10 +994,13 @@ fn show_error_popup(popup_weak: &Weak<PopupWindow>, msg: &str) {
     let anchor = Point { x: 200, y: 200 };
     let pos = place_popup(
         anchor,
-        Size {
-            width: 440,
-            height: 220,
-        },
+        physical_popup_size(
+            popup_weak,
+            Size {
+                width: 440,
+                height: 220,
+            },
+        ),
         work_area_for_point(anchor),
     );
     show_popup_at(popup_weak, &view, pos, false);
@@ -1132,6 +1187,62 @@ mod tests {
         // Anchor near the bottom flips above while preserving negative X.
         let pos_bottom = place_popup(Point { x: -1200, y: 900 }, popup, work_area);
         assert_eq!(pos_bottom, Point { x: -1200, y: 592 });
+    }
+
+    #[test]
+    fn scale_popup_size_scales_logical_size_to_physical() {
+        assert_eq!(
+            scale_popup_size(
+                Size {
+                    width: 440,
+                    height: 340
+                },
+                1.0
+            ),
+            Size {
+                width: 440,
+                height: 340
+            }
+        );
+        assert_eq!(
+            scale_popup_size(
+                Size {
+                    width: 440,
+                    height: 340
+                },
+                1.25
+            ),
+            Size {
+                width: 550,
+                height: 425
+            }
+        );
+        assert_eq!(
+            scale_popup_size(
+                Size {
+                    width: 440,
+                    height: 220
+                },
+                2.0
+            ),
+            Size {
+                width: 880,
+                height: 440
+            }
+        );
+        assert_eq!(
+            scale_popup_size(
+                Size {
+                    width: 440,
+                    height: 340
+                },
+                0.0
+            ),
+            Size {
+                width: 440,
+                height: 340
+            }
+        );
     }
 
     #[test]

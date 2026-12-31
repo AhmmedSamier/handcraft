@@ -108,16 +108,28 @@ fn is_english_or_typo(tok: &str, words: &dyn WordLookup) -> bool {
 
 /// Fast offline spelling fix for clear 1-typo words, skipping protected spans.
 pub fn quick_fix_text(text: &str, words: &dyn WordLookup) -> Option<String> {
-    let protected = super::protect::find_protected_spans(text);
+    // Protected spans use character indices, but the loop below advances in
+    // bytes. Convert spans to byte offsets first so multi-byte characters
+    // (emoji, accented letters, ...) do not shift the comparison or slice
+    // into a non-char-boundary.
+    let char_to_byte: Vec<usize> = text
+        .char_indices()
+        .map(|(byte, _)| byte)
+        .chain(std::iter::once(text.len()))
+        .collect();
+    let protected: Vec<(usize, usize)> = super::protect::find_protected_spans(text)
+        .into_iter()
+        .map(|s| (char_to_byte[s.start], char_to_byte[s.end]))
+        .collect();
     let mut out = String::with_capacity(text.len());
     let mut changed = false;
     let mut i = 0;
     let bytes = text.as_bytes();
 
     while i < bytes.len() {
-        if let Some(span) = protected.iter().find(|s| s.start == i) {
-            out.push_str(&text[span.start..span.end]);
-            i = span.end;
+        if let Some(&(start, end)) = protected.iter().find(|&&(s, _)| s == i) {
+            out.push_str(&text[start..end]);
+            i = end;
             continue;
         }
         let ch = text[i..].chars().next()?;
@@ -348,5 +360,24 @@ mod tests {
         let words = SpellbookWordLookup::load().expect("dict load");
         let fixed = quick_fix_text("is there somee spelling mistae", &words);
         assert_eq!(fixed.as_deref(), Some("is there somee spelling mistake"));
+    }
+
+    #[test]
+    fn quick_fix_does_not_panic_on_emoji_after_ascii_prefix() {
+        let words = StubWords;
+        // Emoji is a protected span; its char index differs from its byte offset.
+        assert_eq!(quick_fix_text("hello world 🚀", &words), None);
+        assert_eq!(quick_fix_text("teh 🚀", &words).as_deref(), Some("the 🚀"));
+    }
+
+    #[test]
+    fn quick_fix_preserves_url_after_non_ascii_prefix() {
+        let words = StubWords;
+        // `é` makes every later char index one less than its byte offset; the
+        // URL must stay untouched while the following typo is still fixed.
+        assert_eq!(
+            quick_fix_text("café https://example.com teh", &words).as_deref(),
+            Some("café https://example.com the")
+        );
     }
 }

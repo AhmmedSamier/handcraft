@@ -161,6 +161,97 @@ fn unknown_prompt_format_is_skipped() {
     assert!(catalog.by_id("unknown-format-model").is_none());
 }
 
+fn catalog_with_file_name(file_name: &str) -> Catalog {
+    let json = serde_json::to_string(&serde_json::json!({
+        "schema_version": 2,
+        "prompt_formats": {
+            "chatml_plain": {
+                "bos": "",
+                "system": ["<|im_start|>system\n", "<|im_end|>\n"],
+                "user": ["<|im_start|>user\n", "<|im_end|>\n"],
+                "assistant_history": ["<|im_start|>assistant\n", "<|im_end|>\n"],
+                "generation_prefix": "<|im_start|>assistant\n",
+                "stop": ["<|im_end|>"]
+            }
+        },
+        "models": [{
+            "id": "file-name-model",
+            "display_name": "File Name Model",
+            "family": "Test",
+            "params": "0.5B",
+            "quant": "Q4_K_M",
+            "file_name": file_name,
+            "url": "https://huggingface.co/test/repo/resolve/0123456789abcdef0123456789abcdef01234567/model.gguf",
+            "size_bytes": 1024,
+            "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "ram_required_mb": 512,
+            "ram_source": "measured",
+            "languages": "English",
+            "license": { "name": "Apache-2.0", "url": "https://example.com/license", "commercial_use": true, "note": "" },
+            "context_length": 4096,
+            "prompt_format": "chatml_plain",
+            "quality_rank": 1,
+            "status": "approved"
+        }]
+    }))
+    .expect("serialize catalog json");
+    Catalog::from_json_str(&json).expect("catalog should parse")
+}
+
+#[test]
+fn unsafe_file_names_are_skipped() {
+    let invalid = [
+        "",
+        ".",
+        "..",
+        "../evil.gguf",
+        "sub/evil.gguf",
+        "sub\\evil.gguf",
+        "/abs/evil.gguf",
+        "C:\\evil.gguf",
+        "C:evil.gguf",
+        "model.txt",
+        "model",
+        ".gguf",
+        "CON.gguf",
+        "con.gguf",
+        "PRN.gguf",
+        "AUX.gguf",
+        "NUL.gguf",
+        "COM1.gguf",
+        "com9.gguf",
+        "LPT1.gguf",
+        "LPT9.gguf",
+        "CON.anything.gguf",
+        "model.gguf ",
+        "model.gguf.",
+    ];
+    for file_name in invalid {
+        let catalog = catalog_with_file_name(file_name);
+        assert!(
+            catalog.by_id("file-name-model").is_none(),
+            "expected file_name {file_name:?} to be rejected"
+        );
+    }
+}
+
+#[test]
+fn safe_file_names_are_accepted() {
+    for file_name in [
+        "model.gguf",
+        "Qwen3.5-0.8B-Q4_K_M.gguf",
+        "COM10.gguf",
+        "console.gguf",
+        "model-1.gguf",
+    ] {
+        let catalog = catalog_with_file_name(file_name);
+        assert!(
+            catalog.by_id("file-name-model").is_some(),
+            "expected file_name {file_name:?} to be accepted"
+        );
+    }
+}
+
 #[test]
 fn load_from_path_falls_back_to_embedded_when_missing() {
     let missing = Path::new("nonexistent-dir-for-handcraft-test/models.json");

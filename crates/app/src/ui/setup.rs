@@ -142,7 +142,15 @@ pub async fn handle_finish_setup(
     autostart: bool,
     prefs: Prefs,
 ) {
-    state.set_prefs(prefs);
+    if let Err(err) = state.set_prefs(prefs) {
+        tracing::warn!(error = %err, "failed to save setup preferences");
+        show_toast(
+            &main_weak,
+            "Could not save setup preferences.",
+            ToastKind::Error,
+        );
+        return;
+    }
     crate::ui::auto::publish_prefs(&state);
     if let Err(err) = state.autostart.set_enabled(autostart) {
         tracing::warn!(error = %err, "failed to update autostart from setup wizard");

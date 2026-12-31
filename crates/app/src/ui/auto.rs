@@ -379,7 +379,10 @@ pub async fn handle_pause_current_app(state: Arc<AppState>, main: Weak<MainWindo
         prefs.rules.blocked.push(lower);
         app_pause_notice(&process, true, prefs.auto_enabled)
     };
-    state.set_prefs(prefs.clone());
+    if let Err(err) = state.set_prefs(prefs.clone()) {
+        tracing::warn!(error = %err, "failed to save app-pause preference");
+        return;
+    }
     publish_prefs(&state);
     push_prefs(&main, &prefs);
     pill::post_info(message);
@@ -390,17 +393,29 @@ pub async fn handle_toggle_pill(state: Arc<AppState>, main: Weak<MainWindow>) {
     let mut prefs = state.prefs_now();
     prefs.pill_hidden = !prefs.pill_hidden;
     let hidden = prefs.pill_hidden;
-    state.set_prefs(prefs.clone());
+    if let Err(err) = state.set_prefs(prefs.clone()) {
+        tracing::warn!(error = %err, "failed to save pill visibility preference");
+        return;
+    }
     pill::post_visibility(hidden);
     push_prefs(&main, &prefs);
 }
 
 /// Saves preferences edited in Settings.
-pub async fn handle_save_prefs(state: Arc<AppState>, prefs: Prefs) {
+///
+/// Returns the persistence error so the dispatcher can keep the dirty flag
+/// and show an error instead of claiming success. On failure the cached
+/// prefs are untouched and no side effects (pill publish, worker switch)
+/// run.
+pub async fn handle_save_prefs(
+    state: Arc<AppState>,
+    prefs: Prefs,
+) -> Result<(), handcraft_core::settings::SettingsError> {
     let use_gpu = prefs.use_gpu;
-    state.set_prefs(prefs);
+    state.set_prefs(prefs)?;
     publish_prefs(&state);
     apply_worker_preference(&state, use_gpu).await;
+    Ok(())
 }
 
 /// Points the local worker at the GPU or CPU build according to the saved preference.
@@ -470,7 +485,10 @@ pub fn push_storage_status(state: &AppState, weak: &Weak<MainWindow>) {
 async fn set_auto_enabled(state: &AppState, main: &Weak<MainWindow>, enabled: bool) {
     let mut prefs = state.prefs_now();
     prefs.auto_enabled = enabled;
-    state.set_prefs(prefs.clone());
+    if let Err(err) = state.set_prefs(prefs.clone()) {
+        tracing::warn!(error = %err, enabled, "failed to save auto-mode preference");
+        return;
+    }
     publish_prefs(state);
     push_prefs(main, &prefs);
 }

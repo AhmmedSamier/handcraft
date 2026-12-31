@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -15,7 +15,8 @@ use crate::inference::InferenceEngine;
 use crate::{BoxFuture, CancelFlag};
 
 use super::download::{
-    CurlDownloader, Downloader, sha256_file_hex, validate_trusted_url, verify_sha256_and_finalize,
+    CurlDownloader, Downloader, finalize_verified, sha256_file_hex, validate_trusted_url,
+    verify_sha256,
 };
 use super::error::ModelError;
 use super::gguf::read_gguf_metadata;
@@ -67,7 +68,12 @@ pub trait ModelManager: Send + Sync {
 struct ActiveDownload {
     cancel: CancelFlag,
     discard: Arc<AtomicBool>,
+    /// Unique claim token; the guard that created the entry may only
+    /// remove it while this token is still installed.
+    token: u64,
 }
+
+static NEXT_ACTIVE_DOWNLOAD_TOKEN: AtomicU64 = AtomicU64::new(1);
 
 /// Default [`ModelManager`] backed by SQLite stores and a [`Downloader`].
 #[derive(Clone)]
@@ -149,22 +155,28 @@ impl DefaultModelManager {
     fn register_active_download(
         &self,
         model_id: &str,
-    ) -> (CancelFlag, Arc<AtomicBool>, ActiveDownloadGuard) {
+    ) -> Result<(CancelFlag, Arc<AtomicBool>, ActiveDownloadGuard), ModelError> {
         let flag = CancelFlag::new();
         let discard = Arc::new(AtomicBool::new(false));
+        let token = NEXT_ACTIVE_DOWNLOAD_TOKEN.fetch_add(1, Ordering::AcqRel);
         let mut guard = lock_active_downloads(&self.active_downloads);
+        if guard.contains_key(model_id) {
+            return Err(ModelError::AlreadyDownloading(model_id.to_string()));
+        }
         guard.insert(
             model_id.to_string(),
             ActiveDownload {
                 cancel: flag.clone(),
                 discard: Arc::clone(&discard),
+                token,
             },
         );
         let drop_guard = ActiveDownloadGuard {
             model_id: model_id.to_string(),
+            token,
             active_downloads: Arc::clone(&self.active_downloads),
         };
-        (flag, discard, drop_guard)
+        Ok((flag, discard, drop_guard))
     }
 }
 
@@ -199,6 +211,10 @@ impl ModelManager for DefaultModelManager {
         model: &'a CatalogModel,
     ) -> BoxFuture<'a, Result<InstalledModel, ModelError>> {
         Box::pin(async move {
+            // Claim the model id first, before any job/file side effects, so
+            // a duplicate Download/Retry is rejected instead of sharing the
+            // same `.part` file with the in-flight download.
+            let (cancel, discard, _active_guard) = self.register_active_download(&model.id)?;
             validate_trusted_url(&model.url)?;
             tokio::fs::create_dir_all(&self.models_dir).await?;
             self.check_disk_space(model.size_bytes)?;
@@ -226,9 +242,9 @@ impl ModelManager for DefaultModelManager {
                 unix_now_secs(),
             )?;
 
-            let (cancel, discard, _active_guard) = self.register_active_download(&model.id);
-
-            let fetch_fut = self.downloader.fetch(&model.url, &part_path, cancel);
+            let fetch_fut = self
+                .downloader
+                .fetch(&model.url, &part_path, cancel.clone());
             tokio::pin!(fetch_fut);
             let mut progress_tick = tokio::time::interval(std::time::Duration::from_millis(200));
             progress_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -245,6 +261,21 @@ impl ModelManager for DefaultModelManager {
             let downloaded_bytes = part_file_len(&part_path).await;
             match fetch_res {
                 Ok(()) => {
+                    // A cancel/discard may have arrived while fetch was
+                    // finishing; do not enter verification on a stale Ok.
+                    if discard.load(Ordering::Acquire) || cancel.is_cancelled() {
+                        abort_verification(
+                            &self.jobs,
+                            &model.id,
+                            &part_path,
+                            &final_path,
+                            false,
+                            discard.load(Ordering::Acquire),
+                            downloaded_bytes,
+                        )
+                        .await?;
+                        return Err(ModelError::Cancelled);
+                    }
                     self.jobs.update_status(
                         &model.id,
                         DownloadStatus::Verifying,
@@ -292,10 +323,20 @@ impl ModelManager for DefaultModelManager {
                 }
             }
 
-            if let Err(err) =
-                verify_sha256_and_finalize(&part_path, &final_path, model.size_bytes, &model.sha256)
-                    .await
-            {
+            if let Err(err) = verify_sha256(&part_path, model.size_bytes, &model.sha256).await {
+                if discard.load(Ordering::Acquire) {
+                    abort_verification(
+                        &self.jobs,
+                        &model.id,
+                        &part_path,
+                        &final_path,
+                        false,
+                        true,
+                        downloaded_bytes,
+                    )
+                    .await?;
+                    return Err(ModelError::Cancelled);
+                }
                 let remaining_bytes = part_file_len(&part_path).await;
                 let msg = err.to_string();
                 self.jobs.update_status(
@@ -306,6 +347,49 @@ impl ModelManager for DefaultModelManager {
                     unix_now_secs(),
                 )?;
                 return Err(err);
+            }
+
+            // Re-check after hashing (the slow step) but before the rename.
+            if discard.load(Ordering::Acquire) || cancel.is_cancelled() {
+                abort_verification(
+                    &self.jobs,
+                    &model.id,
+                    &part_path,
+                    &final_path,
+                    false,
+                    discard.load(Ordering::Acquire),
+                    downloaded_bytes,
+                )
+                .await?;
+                return Err(ModelError::Cancelled);
+            }
+
+            if let Err(err) = finalize_verified(&part_path, &final_path).await {
+                let remaining_bytes = part_file_len(&part_path).await;
+                let msg = err.to_string();
+                self.jobs.update_status(
+                    &model.id,
+                    DownloadStatus::Failed,
+                    remaining_bytes,
+                    Some(&msg),
+                    unix_now_secs(),
+                )?;
+                return Err(err);
+            }
+
+            // Final check before recording the install in the DB.
+            if discard.load(Ordering::Acquire) || cancel.is_cancelled() {
+                abort_verification(
+                    &self.jobs,
+                    &model.id,
+                    &part_path,
+                    &final_path,
+                    true,
+                    discard.load(Ordering::Acquire),
+                    model.size_bytes,
+                )
+                .await?;
+                return Err(ModelError::Cancelled);
             }
 
             let existing_active = self
@@ -346,7 +430,7 @@ impl ModelManager for DefaultModelManager {
         if let Some(job) = self.jobs.get(model_id)?
             && matches!(
                 job.status,
-                DownloadStatus::Pending | DownloadStatus::Downloading
+                DownloadStatus::Pending | DownloadStatus::Downloading | DownloadStatus::Verifying
             )
         {
             let current_bytes = std::fs::metadata(&job.part_path)
@@ -379,12 +463,25 @@ impl ModelManager for DefaultModelManager {
             }
         }
 
+        let job = self.jobs.get(model_id)?;
+        // Final file derived from the job's `.part` path, but only when the
+        // model is not installed: an installed file belongs to `delete()`.
+        let uninstalled_final = match &job {
+            Some(job) if self.store.get(model_id)?.is_none() => final_path_for_part(&job.part_path),
+            _ => None,
+        };
+
         if active {
-            // The running download task removes the `.part` and job row once curl exits.
-            if let Some(job) = self.jobs.get(model_id)?
+            // The running download task removes the `.part` and job row once
+            // fetch/verification exits. Remove a stale final file now so a
+            // retry cannot finalize over it; the task's discard check will
+            // re-clean if a rename already happened.
+            if let Some(job) = &job
                 && matches!(
                     job.status,
-                    DownloadStatus::Pending | DownloadStatus::Downloading
+                    DownloadStatus::Pending
+                        | DownloadStatus::Downloading
+                        | DownloadStatus::Verifying
                 )
             {
                 let current_bytes = std::fs::metadata(&job.part_path)
@@ -398,14 +495,16 @@ impl ModelManager for DefaultModelManager {
                     unix_now_secs(),
                 )?;
             }
+            if let Some(final_path) = uninstalled_final {
+                remove_file_if_exists(&final_path)?;
+            }
             return Ok(());
         }
 
-        if let Some(job) = self.jobs.get(model_id)? {
-            match std::fs::remove_file(&job.part_path) {
-                Ok(()) => {}
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                Err(err) => return Err(ModelError::Io(err)),
+        if let Some(job) = &job {
+            remove_file_if_exists(&job.part_path)?;
+            if let Some(final_path) = uninstalled_final {
+                remove_file_if_exists(&final_path)?;
             }
             self.jobs.delete(model_id)?;
         }
@@ -487,13 +586,21 @@ impl ModelManager for DefaultModelManager {
 
 struct ActiveDownloadGuard {
     model_id: String,
+    token: u64,
     active_downloads: Arc<Mutex<HashMap<String, ActiveDownload>>>,
 }
 
 impl Drop for ActiveDownloadGuard {
     fn drop(&mut self) {
         let mut guard = lock_active_downloads(&self.active_downloads);
-        guard.remove(&self.model_id);
+        // Only remove the entry this guard claimed: a newer download for
+        // the same id must not lose its cancellation entry.
+        if guard
+            .get(&self.model_id)
+            .is_some_and(|entry| entry.token == self.token)
+        {
+            guard.remove(&self.model_id);
+        }
     }
 }
 
@@ -503,6 +610,64 @@ fn lock_active_downloads(
     match lock.lock() {
         Ok(g) => g,
         Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+/// Cleans up after a cancel/discard observed during verification and
+/// returns so the caller can return [`ModelError::Cancelled`].
+///
+/// Discard removes the `.part` (or the already-renamed final file) and the
+/// job row. Pause keeps the `.part` for resume: if the rename already
+/// happened, the final file is renamed back to `.part` instead of being
+/// installed.
+async fn abort_verification(
+    jobs: &SqliteDownloadJobStore,
+    model_id: &str,
+    part_path: &Path,
+    final_path: &Path,
+    final_renamed: bool,
+    discard: bool,
+    downloaded_bytes: u64,
+) -> Result<(), ModelError> {
+    if discard {
+        // Intentionally ignore: best-effort cleanup, as in the fetch path.
+        if final_renamed {
+            let _ = tokio::fs::remove_file(final_path).await;
+        } else {
+            let _ = tokio::fs::remove_file(part_path).await;
+        }
+        let _ = jobs.delete(model_id);
+        return Ok(());
+    }
+    if final_renamed && tokio::fs::rename(final_path, part_path).await.is_err() {
+        // Rollback failed; drop the orphaned final file rather than leave
+        // an uninstalled GGUF behind. A later download restarts from 0.
+        let _ = tokio::fs::remove_file(final_path).await;
+    }
+    jobs.update_status(
+        model_id,
+        DownloadStatus::Paused,
+        downloaded_bytes,
+        Some("cancelled by user"),
+        unix_now_secs(),
+    )?;
+    Ok(())
+}
+
+/// Derives the final `.gguf` path from a `<file_name>.part` path.
+fn final_path_for_part(part_path: &Path) -> Option<PathBuf> {
+    let stem = part_path.file_name()?.to_str()?.strip_suffix(".part")?;
+    if stem.is_empty() {
+        return None;
+    }
+    Some(part_path.with_file_name(stem))
+}
+
+fn remove_file_if_exists(path: &Path) -> Result<(), ModelError> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(ModelError::Io(err)),
     }
 }
 

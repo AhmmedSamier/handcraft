@@ -114,7 +114,7 @@ pub fn post_green_flash(anchor: ScreenRect, rects: Vec<ScreenRect>) {
         ui.sync_window();
         ui.green_fade
             .start(TimerMode::SingleShot, Duration::from_millis(650), || {
-                with_underline(|u| u.win.set_green_opacity(0.4));
+                with_underline(|u| u.finish_green_flash());
             });
     });
 }
@@ -144,6 +144,16 @@ pub fn post_hide() {
 }
 
 impl UnderlineUi {
+    /// Completes the green flash: fade fully to 0 and clear the items with
+    /// `post_hide` semantics (the window hides unless an indicator remains).
+    fn finish_green_flash(&mut self) {
+        self.win.set_green_opacity(0.0);
+        self.has_underlines = false;
+        self.win
+            .set_items(Rc::new(VecModel::<UnderlineItem>::default()).into());
+        self.sync_window();
+    }
+
     fn set_typed_items(&mut self, anchor: ScreenRect, rects: Vec<(ScreenRect, &'static str)>) {
         if rects.is_empty() {
             self.has_underlines = false;

@@ -102,7 +102,12 @@ OPTIONS:
     --data-dir <PATH>     Override the application data directory
     --use-model <PATH>    Import and activate a local .gguf model on startup
     -V, --version         Print version information
-    -h, --help            Print this help message",
+    -h, --help            Print this help message
+
+NOTES:
+    Only one instance runs at a time. Launching a second copy leaves an
+    activation request for the running instance (which shows its window
+    on its next idle check, up to ~30 s later) and exits immediately.",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -158,7 +163,12 @@ fn main() -> ExitCode {
 
     let _instance_lock = match SingleInstanceLock::try_acquire(&data_dir) {
         Ok(Some(lock)) => lock,
-        Ok(None) => return ExitCode::SUCCESS,
+        Ok(None) => {
+            // Another instance holds the lock: signal it (best-effort,
+            // bounded single file write) and exit without starting a UI.
+            let _ = crate::bootstrap::instance::request_activation(&data_dir);
+            return ExitCode::SUCCESS;
+        }
         Err(err) => {
             eprintln!("failed to acquire single-instance lock: {err}");
             return ExitCode::FAILURE;

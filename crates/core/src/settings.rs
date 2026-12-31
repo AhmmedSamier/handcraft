@@ -26,6 +26,37 @@ pub trait SettingsStore: Send + Sync {
 
     /// Deletes `key`, returning `true` if a row was removed.
     fn delete(&self, key: &str) -> Result<bool, SettingsError>;
+
+    /// Writes every `(key, value)` pair all-or-nothing.
+    ///
+    /// The default implementation snapshots prior values first and, if any
+    /// write fails, restores every entry attempted so far (deleting entries
+    /// that did not exist before) before returning the original error.
+    /// Backends with transactions should override this to roll back instead.
+    fn set_many(&self, entries: &[(String, String)]) -> Result<(), SettingsError> {
+        let mut priors: Vec<(String, Option<String>)> = Vec::with_capacity(entries.len());
+        for (key, _) in entries {
+            priors.push((key.clone(), self.get(key)?));
+        }
+        for (index, (key, value)) in entries.iter().enumerate() {
+            if let Err(err) = self.set(key, value) {
+                for (prior_key, prior_value) in &priors[..=index] {
+                    match prior_value {
+                        Some(prior) => {
+                            // Intentionally ignore: best-effort compensation.
+                            let _ = self.set(prior_key, prior);
+                        }
+                        None => {
+                            // Intentionally ignore: best-effort compensation.
+                            let _ = self.delete(prior_key);
+                        }
+                    }
+                }
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
 }
 
 /// SQLite-backed [`SettingsStore`] operating on the `setting` table.
@@ -75,6 +106,27 @@ impl SettingsStore for SqliteSettingsStore {
             Ok(changed > 0)
         })
     }
+
+    fn set_many(&self, entries: &[(String, String)]) -> Result<(), SettingsError> {
+        self.db.with_conn(|conn| {
+            let tx = conn.transaction()?;
+            let now = unix_now_secs();
+            for (key, value) in entries {
+                tx.execute(
+                    "
+                    INSERT INTO setting (key, value, updated_at)
+                    VALUES (?1, ?2, ?3)
+                    ON CONFLICT(key) DO UPDATE SET
+                        value = excluded.value,
+                        updated_at = excluded.updated_at;
+                    ",
+                    rusqlite::params![key, value, now],
+                )?;
+            }
+            tx.commit()?;
+            Ok(())
+        })
+    }
 }
 
 fn unix_now_secs() -> i64 {
@@ -110,5 +162,19 @@ mod tests {
         assert!(store.delete("theme").expect("delete existing"));
         assert!(!store.delete("theme").expect("delete missing"));
         assert_eq!(store.get("theme").expect("get after delete"), None);
+    }
+
+    #[test]
+    fn set_many_writes_all_pairs() {
+        let db = Arc::new(Db::open_in_memory().expect("open in-memory db"));
+        let store = SqliteSettingsStore::new(db);
+        store
+            .set_many(&[
+                ("a".to_string(), "1".to_string()),
+                ("b".to_string(), "2".to_string()),
+            ])
+            .expect("set_many");
+        assert_eq!(store.get("a").expect("get a").as_deref(), Some("1"));
+        assert_eq!(store.get("b").expect("get b").as_deref(), Some("2"));
     }
 }

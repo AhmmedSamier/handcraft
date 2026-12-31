@@ -459,6 +459,27 @@ pub fn save_binding(
     store.set(&action.storage_key(), &value)
 }
 
+/// Persists several bindings all-or-nothing via [`SettingsStore::set_many`].
+///
+/// On failure no binding is left half-written: transactional backends roll
+/// back, others restore the prior values. Passing `None` stores an empty
+/// string (unassigned).
+pub fn save_bindings(
+    store: &dyn SettingsStore,
+    bindings: &[(HotkeyAction, Option<&Binding>)],
+) -> Result<(), SettingsError> {
+    let entries: Vec<(String, String)> = bindings
+        .iter()
+        .map(|(action, binding)| {
+            (
+                action.storage_key(),
+                binding.map(Binding::to_stored).unwrap_or_default(),
+            )
+        })
+        .collect();
+    store.set_many(&entries)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -593,6 +614,70 @@ mod tests {
         let undo_s = suggestions_for(HotkeyAction::Undo, &HotkeyAction::Undo.default_binding());
         assert_eq!(undo_s[0].display_label(), "Ctrl+Alt+Shift+Z");
         assert_eq!(undo_s[1].display_label(), "Alt+Shift+Z");
+    }
+
+    struct FailOnKey {
+        inner: MemStore,
+        fail_key: &'static str,
+    }
+
+    impl SettingsStore for FailOnKey {
+        fn get(&self, key: &str) -> Result<Option<String>, SettingsError> {
+            self.inner.get(key)
+        }
+        fn set(&self, key: &str, value: &str) -> Result<(), SettingsError> {
+            if key == self.fail_key {
+                return Err(SettingsError::Db(rusqlite::Error::InvalidQuery));
+            }
+            self.inner.set(key, value)
+        }
+        fn delete(&self, key: &str) -> Result<bool, SettingsError> {
+            self.inner.delete(key)
+        }
+    }
+
+    #[test]
+    fn save_bindings_writes_all_entries() {
+        let store = MemStore::new();
+        let a = HotkeyAction::Popup.default_binding();
+        save_bindings(
+            &store,
+            &[(HotkeyAction::Popup, Some(&a)), (HotkeyAction::Undo, None)],
+        )
+        .expect("save all");
+        assert_eq!(
+            store.get("hotkey.popup").expect("get").as_deref(),
+            Some(a.to_stored().as_str())
+        );
+        assert_eq!(store.get("hotkey.undo").expect("get").as_deref(), Some(""));
+    }
+
+    #[test]
+    fn save_bindings_restores_prior_values_on_failure() {
+        let store = FailOnKey {
+            inner: MemStore::new(),
+            fail_key: "hotkey.undo",
+        };
+        store
+            .inner
+            .set("hotkey.popup", "Ctrl+Alt+KeyQ")
+            .expect("seed");
+        let a = HotkeyAction::Popup.default_binding();
+        let b = HotkeyAction::Undo.default_binding();
+        let err = save_bindings(
+            &store,
+            &[
+                (HotkeyAction::Popup, Some(&a)),
+                (HotkeyAction::Undo, Some(&b)),
+            ],
+        );
+        assert!(err.is_err());
+        assert_eq!(
+            store.get("hotkey.popup").expect("get").as_deref(),
+            Some("Ctrl+Alt+KeyQ"),
+            "first write must be rolled back, not left partial"
+        );
+        assert_eq!(store.get("hotkey.undo").expect("get"), None);
     }
 
     #[test]

@@ -22,6 +22,10 @@ pub enum ModelError {
     #[error("Download cancelled.")]
     Cancelled,
 
+    /// A download for this model is already in progress.
+    #[error("Download already in progress: {0}")]
+    AlreadyDownloading(String),
+
     /// Network or curl failure; the `.part` file is kept for resume.
     #[error("Download paused: {0}")]
     DownloadPaused(String),

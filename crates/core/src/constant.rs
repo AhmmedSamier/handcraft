@@ -65,6 +65,12 @@ pub const WORKER_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 /// Maximum duration allowed for a single inference request.
 pub const WORKER_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Maximum duration allowed to load a model into the worker. Larger than
+/// [`WORKER_REQUEST_TIMEOUT`]: a cold model load (decompressing / mapping a
+/// multi-GB GGUF on a slow disk) can legitimately exceed 30 s, while request
+/// generation, prefix prefill, and benchmarks should not.
+pub const WORKER_LOAD_TIMEOUT: Duration = Duration::from_secs(120);
+
 // ---------------------------------------------------------------------------
 // Cache & storage
 // ---------------------------------------------------------------------------

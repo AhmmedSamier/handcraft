@@ -3,7 +3,7 @@
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use handcraft_core::hardware::{
     HardwareInfo, HardwareProfile, HardwareProfileStore, measure_memory_bandwidth_gbps,
@@ -501,12 +501,20 @@ async fn load_or_probe_hardware(state: &AppState) -> Option<HardwareInfo> {
         .ok()?
         .ok()?;
     let store = HardwareProfileStore::new(Arc::clone(&state.db));
+    // Preserve a previously measured bandwidth: saving 0.0 here would
+    // erase the cache that `measure_bw_or_cached` is about to read.
+    let existing = store.load().ok().flatten();
+    let preserved_bw = preserved_mem_bandwidth(existing.as_ref());
     let profile = HardwareProfile {
         ram_total_mb: probed.total_ram_mb,
         cpu_cores: probed.physical_cores,
         has_avx2: probed.has_avx2,
-        mem_bandwidth_gbps: 0.0,
-        measured_at: 0,
+        mem_bandwidth_gbps: preserved_bw,
+        measured_at: if preserved_bw > 0.0 {
+            existing.map(|p| p.measured_at).unwrap_or(0)
+        } else {
+            0
+        },
     };
     let _ = store.save(&profile);
     Some(probed)
@@ -519,9 +527,57 @@ async fn measure_bw_or_cached(state: &AppState) -> f64 {
     {
         return profile.mem_bandwidth_gbps;
     }
-    tokio::task::spawn_blocking(measure_memory_bandwidth_gbps)
+    let bw = tokio::task::spawn_blocking(measure_memory_bandwidth_gbps)
         .await
-        .unwrap_or(20.0)
+        .unwrap_or(20.0);
+    if bw.is_finite() && bw > 0.0 {
+        // Persist so the next Models page load hits the cache instead of
+        // rerunning the 256 MiB benchmark.
+        let existing = store.load().ok().flatten();
+        let profile = profile_with_measured_bandwidth(existing, bw, unix_now_secs());
+        let _ = store.save(&profile);
+    }
+    bw
+}
+
+/// Returns the cached bandwidth from `existing` when it is positive, else 0.0.
+fn preserved_mem_bandwidth(existing: Option<&HardwareProfile>) -> f64 {
+    existing
+        .and_then(|profile| {
+            (profile.mem_bandwidth_gbps.is_finite() && profile.mem_bandwidth_gbps > 0.0)
+                .then_some(profile.mem_bandwidth_gbps)
+        })
+        .unwrap_or(0.0)
+}
+
+/// Returns a profile to save with `mem_bandwidth_gbps` measured at
+/// `measured_at`, preserving the other fields of `existing` when present.
+fn profile_with_measured_bandwidth(
+    existing: Option<HardwareProfile>,
+    mem_bandwidth_gbps: f64,
+    measured_at: i64,
+) -> HardwareProfile {
+    match existing {
+        Some(mut profile) => {
+            profile.mem_bandwidth_gbps = mem_bandwidth_gbps;
+            profile.measured_at = measured_at;
+            profile
+        }
+        None => HardwareProfile {
+            ram_total_mb: 0,
+            cpu_cores: 0,
+            has_avx2: false,
+            mem_bandwidth_gbps,
+            measured_at,
+        },
+    }
+}
+
+fn unix_now_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
 }
 
 /// The recommended catalog model for this PC as `(model id, short label)`.
@@ -546,4 +602,43 @@ pub async fn recommended_model(state: &Arc<AppState>) -> Option<(String, String)
         model.ram_required_mb
     );
     Some((rec.model_id, label))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn profile(mem_bandwidth_gbps: f64) -> HardwareProfile {
+        HardwareProfile {
+            ram_total_mb: 8192,
+            cpu_cores: 4,
+            has_avx2: true,
+            mem_bandwidth_gbps,
+            measured_at: 123,
+        }
+    }
+
+    #[test]
+    fn preserved_bandwidth_keeps_positive_cached_value() {
+        assert_eq!(preserved_mem_bandwidth(Some(&profile(18.5))), 18.5);
+        assert_eq!(preserved_mem_bandwidth(Some(&profile(0.0))), 0.0);
+        assert_eq!(preserved_mem_bandwidth(Some(&profile(-1.0))), 0.0);
+        assert_eq!(preserved_mem_bandwidth(Some(&profile(f64::NAN))), 0.0);
+        assert_eq!(preserved_mem_bandwidth(None), 0.0);
+    }
+
+    #[test]
+    fn profile_with_measured_bandwidth_preserves_other_fields() {
+        let updated = profile_with_measured_bandwidth(Some(profile(0.0)), 32.25, 999);
+        assert_eq!(updated.mem_bandwidth_gbps, 32.25);
+        assert_eq!(updated.measured_at, 999);
+        assert_eq!(updated.ram_total_mb, 8192);
+        assert_eq!(updated.cpu_cores, 4);
+        assert!(updated.has_avx2);
+
+        let fresh = profile_with_measured_bandwidth(None, 20.0, 999);
+        assert_eq!(fresh.mem_bandwidth_gbps, 20.0);
+        assert_eq!(fresh.measured_at, 999);
+        assert_eq!(fresh.ram_total_mb, 0);
+    }
 }

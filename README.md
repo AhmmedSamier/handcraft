@@ -2,6 +2,8 @@
 
 A quiet writing companion for any app's text box. It fixes your spelling and grammar as you type, using a model that runs on your own PC by default.
 
+**Platform support:** Handcraft is Windows-only (x64). macOS/Linux adapter code exists in-tree but is not built, tested, or released.
+
 ## Features
 - **Auto mode:** pause for a moment and Handcraft quietly fixes the sentence you just wrote, in place. Ctrl+Z (or `Ctrl+Alt+Z`) undoes it, and a small Undo chip stays for a few seconds.
 - **A pill, not a window:** a thin, soft glass line that only grows when it has something to say. Drag it anywhere, hide it completely with `Ctrl+Alt+H`.
@@ -16,7 +18,7 @@ A quiet writing companion for any app's text box. It fixes your spelling and gra
 - With an **API provider** connected, the text you fix (in auto mode, the sentence you just paused on) is sent to that provider. Auto mode only does this after you opt in, and only in the apps you allow. A small ring on the pill shows when the engine is a cloud one.
 - Your API key is stored in the operating system's secret vault. It is never written to a settings file and is not passed on a command line.
 - The only network traffic Handcraft makes is model downloads you start and, if you connect one, requests to your API provider. Both use the system's `curl`.
-- Password fields and terminals are never read, apps running as administrator are left alone, and the clipboard is restored after every edit.
+- Password fields and terminals are never read, apps running as administrator are left alone, and text/non-GDI clipboard content is restored after edits where possible; clipboard formats that cannot be copied as raw bytes (GDI-handle formats such as bitmaps/metafiles) may not be preserved.
 
 ## Shortcuts
 All shortcuts except `Tab` can be customized in **Settings → Hotkeys**.
@@ -34,5 +36,7 @@ All shortcuts except `Tab` can be customized in **Settings → Hotkeys**.
 
 ## Install
 Download the installer or the portable zip from the [Releases](../../releases) page and check it against `SHA256SUMS.txt`. The build is unsigned, so Windows SmartScreen may warn: click **More info** then **Run anyway**.
+
+Launching a second copy can wake/activate the running instance (it may take up to ~30 s).
 
 The first time you type, the pill offers to set up a model (the recommended one for your PC) or to connect an API.
