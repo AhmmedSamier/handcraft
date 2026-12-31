@@ -369,6 +369,8 @@ pub struct PillUi {
     last_countdown: f32,
     working_since: Option<Instant>,
     notice_until: Option<Instant>,
+    /// Restores the tray status line after a suppressed ON/OFF notice.
+    tray_notice: Timer,
     revert: Timer,
     shrink: Timer,
     stitch_hide: Timer,
@@ -458,6 +460,13 @@ pub fn post_auto_mode(enabled: bool, text: String) {
         if !pill_allowed(p.prefs.pill_hidden, p.fullscreen) {
             p.tray
                 .set_status_line(format!("Auto mode {}", if enabled { "ON" } else { "OFF" }));
+            // Undo the temporary tray line after the notice dwell, so the
+            // underlying model/hotkey status is not lost for good. Restarting
+            // keeps only the latest notice's dwell.
+            p.tray_notice
+                .start(TimerMode::SingleShot, Duration::from_secs(3), || {
+                    with_pill(|p| p.tray.restore_status_line(&p.state.engine.status()));
+                });
             return;
         }
         p.show_view(
@@ -559,6 +568,7 @@ pub fn install(
         last_countdown: -1.0,
         working_since: None,
         notice_until: None,
+        tray_notice: Timer::default(),
         revert: Timer::default(),
         shrink: Timer::default(),
         stitch_hide: Timer::default(),

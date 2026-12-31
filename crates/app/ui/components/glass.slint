@@ -566,6 +566,19 @@ export component NeonSlider inherits Rectangle {
     private property <bool> dragging: area.pressed;
     private property <float> keyboard-step: root.step > 0 ? root.step : (root.maximum - root.minimum) / 100.0;
 
+    // Trailing debounce: a drag (or held key) fires many value changes, but
+    // consumers save durably on `changed`, so emit once, ~500ms after the
+    // last change, with the final value. The value itself updates at once.
+    commit-timer := Timer {
+        interval: 500ms;
+        running: false;
+        triggered => { root.changed(root.value); }
+    }
+
+    function schedule_changed() {
+        commit-timer.restart();
+    }
+
     height: 28px;
     min-width: 120px;
     background: transparent;
@@ -583,32 +596,32 @@ export component NeonSlider inherits Rectangle {
         key-pressed(event) => {
             if event.text == Key.LeftArrow || event.text == Key.DownArrow {
                 root.value = clamp(root.value - root.keyboard-step, root.minimum, root.maximum);
-                root.changed(root.value);
+                root.schedule_changed();
                 return accept;
             }
             if event.text == Key.RightArrow || event.text == Key.UpArrow {
                 root.value = clamp(root.value + root.keyboard-step, root.minimum, root.maximum);
-                root.changed(root.value);
+                root.schedule_changed();
                 return accept;
             }
             if event.text == Key.PageDown {
                 root.value = clamp(root.value - 10.0 * root.keyboard-step, root.minimum, root.maximum);
-                root.changed(root.value);
+                root.schedule_changed();
                 return accept;
             }
             if event.text == Key.PageUp {
                 root.value = clamp(root.value + 10.0 * root.keyboard-step, root.minimum, root.maximum);
-                root.changed(root.value);
+                root.schedule_changed();
                 return accept;
             }
             if event.text == Key.Home {
                 root.value = root.minimum;
-                root.changed(root.value);
+                root.schedule_changed();
                 return accept;
             }
             if event.text == Key.End {
                 root.value = root.maximum;
-                root.changed(root.value);
+                root.schedule_changed();
                 return accept;
             }
             return reject;
@@ -684,7 +697,7 @@ export component NeonSlider inherits Rectangle {
             let clamped = clamp(snapped, root.minimum, root.maximum);
             if (clamped != root.value) {
                 root.value = clamped;
-                root.changed(clamped);
+                root.schedule_changed();
             }
         }
         pointer-event(e) => {

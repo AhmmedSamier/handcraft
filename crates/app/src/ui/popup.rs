@@ -216,10 +216,15 @@ pub fn initial_popup_status(
 /// blocklist (terminals, password managers, Handcraft itself).
 ///
 /// Reuses [`AppRules::check`] with `cloud = false` so only the
-/// `Unsupported` refusal (the `NEVER` list, or an unidentifiable process)
-/// blocks the manual popup; user-paused apps and API allow-lists are
-/// auto-mode concerns and do not block an explicit hotkey press.
+/// `Unsupported` refusal (the `NEVER` list) blocks the manual popup;
+/// user-paused apps and API allow-lists are auto-mode concerns and do not
+/// block an explicit hotkey press. An empty name means the process lookup
+/// failed (the caller maps `None` to `""`), which is fail-closed but is
+/// not a blocklist hit, so it gets honest "could not verify" copy.
 pub fn popup_blocklist_refusal(rules: &AppRules, process_name: &str) -> Option<&'static str> {
+    if process_name.trim().is_empty() {
+        return Some("Could not verify the active app; popup unavailable.");
+    }
     match rules.check(process_name, false) {
         Err(Refusal::Unsupported) => Some("Terminals and password managers aren't supported."),
         _ => None,
@@ -499,7 +504,10 @@ pub async fn handle_hotkey_pressed(state: Arc<AppState>, popup_weak: Weak<PopupW
         ..PopupState::default()
     };
 
-    if over_llm_limit {
+    // Only the over-limit `Done` state carries this guidance: when no
+    // engine is ready, `NoModel` ("Pick a model…") wins and the text
+    // would contradict that card.
+    if over_llm_limit && view.status == PopupStatus::Done {
         view.status_text =
             format!("Select up to {LLM_MAX_INPUT_CHARS} characters for AI suggestions");
     }
@@ -1510,6 +1518,16 @@ mod tests {
             initial_popup_status(true, true, false, true),
             PopupStatus::Done
         );
+        // Both conditions: no engine wins over the over-limit state, so
+        // the caller must not pair NoModel with over-limit guidance text.
+        assert_eq!(
+            initial_popup_status(false, true, false, true),
+            PopupStatus::NoModel
+        );
+        assert_eq!(
+            initial_popup_status(false, false, false, true),
+            PopupStatus::NoModel
+        );
     }
 
     #[test]
@@ -1529,6 +1547,21 @@ mod tests {
             );
         }
         assert!(popup_blocklist_refusal(&rules, "notepad.exe").is_none());
+        // A genuine NEVER-list hit keeps the blocklist copy.
+        assert_eq!(
+            popup_blocklist_refusal(&rules, "WindowsTerminal.exe"),
+            Some("Terminals and password managers aren't supported.")
+        );
+        // Unknown process (lookup failure, mapped to "") is fail-closed
+        // but is not a blocklist hit, so it must not claim one.
+        assert_eq!(
+            popup_blocklist_refusal(&rules, ""),
+            Some("Could not verify the active app; popup unavailable.")
+        );
+        assert_eq!(
+            popup_blocklist_refusal(&rules, "  "),
+            Some("Could not verify the active app; popup unavailable.")
+        );
         // User-paused apps are an auto-mode concern, not a popup refusal.
         let paused = AppRules {
             blocked: vec!["code.exe".to_string()],

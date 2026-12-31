@@ -401,12 +401,12 @@ pub async fn handle_toggle_pill(state: Arc<AppState>, main: Weak<MainWindow>) {
     push_prefs(&main, &prefs);
 }
 
-/// Saves preferences edited in Settings.
+/// Saves preferences edited in Settings (immediate-save: no dirty flag).
 ///
-/// Returns the persistence error so the dispatcher can keep the dirty flag
-/// and show an error instead of claiming success. On failure the cached
-/// prefs are untouched and no side effects (pill publish, worker switch)
-/// run.
+/// Returns the persistence error so the dispatcher can show an error
+/// instead of claiming success. On failure the cached prefs are untouched
+/// and no side effects (pill publish, worker switch) run. Whether the
+/// dispatcher shows a success toast is its own `report` choice.
 pub async fn handle_save_prefs(
     state: Arc<AppState>,
     prefs: Prefs,

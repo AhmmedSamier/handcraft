@@ -45,6 +45,9 @@ pub struct TraySlot {
 struct TrayState {
     weak: Weak<AppTray>,
     hotkey_available: bool,
+    /// Last non-notice status line, so a temporary ON/OFF notice can be
+    /// undone instead of permanently overwriting e.g. "Model unloaded".
+    underlying: Option<String>,
 }
 
 impl TraySlot {
@@ -57,16 +60,33 @@ impl TraySlot {
         *guard = Some(TrayState {
             weak,
             hotkey_available,
+            underlying: Some(if hotkey_available {
+                "Model unloaded".to_string()
+            } else {
+                "Hotkey unavailable".to_string()
+            }),
         });
+    }
+
+    /// Records the current non-notice status line (e.g. the startup line
+    /// set directly on the tray) for later restoration.
+    pub fn set_underlying_status(&self, text: String) {
+        let mut guard = match self.inner.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Some(tray) = guard.as_mut() {
+            tray.underlying = Some(text);
+        }
     }
 
     /// Updates the tray status line to reflect `status` when the hotkey is available.
     pub fn update_for_engine(&self, status: &EngineStatus) {
-        let guard = match self.inner.lock() {
+        let mut guard = match self.inner.lock() {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
         };
-        let Some(tray) = guard.as_ref() else {
+        let Some(tray) = guard.as_mut() else {
             return;
         };
         if !tray.hotkey_available {
@@ -74,7 +94,34 @@ impl TraySlot {
         }
         let weak = tray.weak.clone();
         let line = format_tray_status(status);
+        tray.underlying = Some(line.clone());
         // Intentionally ignore: UI event loop may have already exited during shutdown.
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(tray) = weak.upgrade() {
+                tray.set_status_line(line.into());
+            }
+        });
+    }
+
+    /// Restores the tray status line recorded by [`Self::set_underlying_status`]
+    /// or [`Self::update_for_engine`] after a temporary notice, re-deriving
+    /// from `status` when nothing was recorded.
+    pub fn restore_status_line(&self, status: &EngineStatus) {
+        let guard = match self.inner.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let Some(tray) = guard.as_ref() else {
+            return;
+        };
+        let line = tray.underlying.clone().unwrap_or_else(|| {
+            if tray.hotkey_available {
+                format_tray_status(status)
+            } else {
+                "Hotkey unavailable".to_string()
+            }
+        });
+        let weak = tray.weak.clone();
         let _ = slint::invoke_from_event_loop(move || {
             if let Some(tray) = weak.upgrade() {
                 tray.set_status_line(line.into());
@@ -84,6 +131,8 @@ impl TraySlot {
 
     /// Sets the tray status line unconditionally (e.g. an ON/OFF notice the
     /// pill suppressed because it is hidden or a fullscreen app is active).
+    /// This does not replace the recorded underlying line; call
+    /// [`Self::restore_status_line`] after the notice dwell to undo it.
     pub fn set_status_line(&self, text: String) {
         let guard = match self.inner.lock() {
             Ok(g) => g,
@@ -658,13 +707,15 @@ pub fn run_gui(
                 tray.as_weak(),
                 _hotkey.as_ref().is_some_and(HotkeyHandle::any_active),
             );
-            if _hotkey.is_none() {
-                tray.set_status_line("Hotkey unavailable".into());
+            let initial_line = if _hotkey.is_none() {
+                "Hotkey unavailable".to_string()
             } else if let Some(msg) = failed_tray {
-                tray.set_status_line(msg.into());
+                msg
             } else {
-                tray.set_status_line("Model unloaded".into());
-            }
+                "Model unloaded".to_string()
+            };
+            tray.set_status_line(initial_line.clone().into());
+            tray_slot.set_underlying_status(initial_line);
             let weak_open = window.as_weak();
             tray.on_open_window(move || {
                 if let Some(win) = weak_open.upgrade() {
