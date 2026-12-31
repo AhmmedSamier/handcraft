@@ -587,17 +587,9 @@ pub async fn handle_toggle_engine(state: Arc<AppState>, main: Weak<MainWindow>) 
     }
 }
 
-/// Shows the setup card's recommendation.
-pub async fn handle_prepare_setup(state: Arc<AppState>) {
-    if let Some((_, label)) = crate::ui::models::recommended_model(&state).await {
-        pill::post_recommendation(label);
-    }
-}
-
-/// Downloads the recommended model, makes it active and closes the setup card.
+/// Downloads the recommended model and makes it active.
 pub async fn handle_download_recommended(state: Arc<AppState>, main: Weak<MainWindow>) {
-    let Some((id, label)) = crate::ui::models::recommended_model(&state).await else {
-        pill::post_setup_busy(false, String::new());
+    let Some((id, _label)) = crate::ui::models::recommended_model(&state).await else {
         return;
     };
     let weak_start = main.clone();
@@ -607,12 +599,10 @@ pub async fn handle_download_recommended(state: Arc<AppState>, main: Weak<MainWi
             win.set_setup_downloading(true);
         }
     });
-    pill::post_setup_busy(true, format!("Downloading {label}. You can keep working."));
     let downloaded =
         crate::ui::models::handle_download_model(Arc::clone(&state), main.clone(), id.clone())
             .await;
     if !downloaded {
-        pill::post_setup_busy(false, String::new());
         let weak_end = main.clone();
         let _ = slint::invoke_from_event_loop(move || {
             if let Some(win) = weak_end.upgrade() {
@@ -627,7 +617,6 @@ pub async fn handle_download_recommended(state: Arc<AppState>, main: Weak<MainWi
         auto.reset_backoff();
     }
     publish_prefs(&state);
-    pill::post_setup_busy(false, String::new());
     let ready = state.readiness().is_ready();
     let weak_end = main.clone();
     let _ = slint::invoke_from_event_loop(move || {

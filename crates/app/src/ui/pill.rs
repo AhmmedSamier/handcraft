@@ -1,4 +1,4 @@
-//! The floating pill, the in-field stitch and the setup card.
+//! The floating pill and the in-field stitch.
 //!
 //! Everything here runs on the UI thread. Other threads talk to it through the `post_*`
 //! functions, which hop onto the event loop. Windows are styled by `handcraft-os` so they
@@ -17,9 +17,10 @@ use slint::winit_030::WinitWindowAccessor;
 use slint::winit_030::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use slint::{ComponentHandle, LogicalSize, PhysicalPosition, Timer, TimerMode};
 
+use super::TraySlot;
 use crate::bootstrap::runtime::{AppCommand, BackgroundRuntime};
 use crate::bootstrap::state::AppState;
-use crate::{Accent as AccentGlobal, PillWindow, SetupWindow, StitchWindow};
+use crate::{Accent as AccentGlobal, PillWindow, StitchWindow};
 
 /// How long a window shrink waits so the morph can finish before the window follows.
 const SHRINK_DELAY: Duration = Duration::from_millis(300);
@@ -77,7 +78,10 @@ pub fn view_for(status: &AutoStatus) -> PillView {
             label,
             action: "Undo",
             secondary_action: "Original",
-            dwell: Some(ms(3000)),
+            // Long enough to read an elided label and reach Undo/Original;
+            // hovering or pressing the pill pauses the timer (see
+            // `sync_dwell_interaction`).
+            dwell: Some(ms(5000)),
         },
         AutoStatus::OriginalRestored => PillView {
             mode: "info",
@@ -142,7 +146,16 @@ pub fn view_for(status: &AutoStatus) -> PillView {
 }
 
 /// Logical size `(width, height)` of the pill for a view (or the hover state of rest).
-pub fn size_for(mode: &str, label: &str, action: &str, hover: bool, cloud: bool) -> (f32, f32) {
+/// `secondary` is measured the same way as `action` so a longer secondary
+/// chip cannot clip.
+pub fn size_for(
+    mode: &str,
+    label: &str,
+    action: &str,
+    secondary: &str,
+    hover: bool,
+    cloud: bool,
+) -> (f32, f32) {
     const CHAR: f32 = 7.1;
     if mode == "idle" {
         return if hover {
@@ -150,6 +163,9 @@ pub fn size_for(mode: &str, label: &str, action: &str, hover: bool, cloud: bool)
                 12.0 + label.chars().count() as f32 * CHAR + 20.0 + if cloud { 14.0 } else { 0.0 },
                 28.0,
             )
+        } else if cloud {
+            // Room for the persistent amber cloud ring at the right end.
+            (44.0, 10.0)
         } else {
             (36.0, 10.0)
         };
@@ -161,7 +177,11 @@ pub fn size_for(mode: &str, label: &str, action: &str, hover: bool, cloud: bool)
         return (22.0, 22.0);
     }
     if mode == "autooff" {
-        return (52.0, 18.0);
+        // Sized from the actual chip text ("Auto off · click to turn on").
+        return (
+            "Auto off · click to turn on".chars().count() as f32 * CHAR + 20.0,
+            20.0,
+        );
     }
     if mode == "paused" {
         return (80.0, 20.0);
@@ -188,9 +208,10 @@ pub fn size_for(mode: &str, label: &str, action: &str, hover: bool, cloud: bool)
     if !action.is_empty() {
         w += action.chars().count() as f32 * 7.4 + 14.0 + 8.0;
     }
-    if mode == "done" {
-        // Room for the "Original" chip next to "Undo".
-        w += 8.0 * 7.4 + 14.0 + 6.0;
+    if !secondary.is_empty() {
+        // Room for the actual secondary chip (e.g. "Original") next to the
+        // primary action, measured from its text rather than hard-coded.
+        w += secondary.chars().count() as f32 * 7.4 + 14.0 + 6.0;
     }
     let h = if is_notice { 34.0 } else { 28.0 };
     (w.clamp(64.0, if is_notice { 420.0 } else { 360.0 }), h)
@@ -318,15 +339,20 @@ fn hwnd_of(window: &slint::Window) -> Option<isize> {
 pub struct PillUi {
     state: Arc<AppState>,
     rt: Arc<RuntimeSender>,
+    tray: TraySlot,
     pill: PillWindow,
     stitch: StitchWindow,
-    setup: SetupWindow,
     prefs: Prefs,
     cloud: bool,
     provider_name: String,
     needs_setup: bool,
     view: PillView,
     hover: bool,
+    pressed: bool,
+    /// Deadline of the running dwell timer, or `None` when paused/stopped.
+    dwell_deadline: Option<Instant>,
+    /// Remaining dwell stored while the pill is hovered or pressed.
+    dwell_remaining: Option<Duration>,
     window_size: (f32, f32),
     home: (i32, i32),
     /// Work area of the monitor `home` belongs to (restored, not primary).
@@ -423,8 +449,17 @@ pub fn post_prefs(prefs: Prefs, cloud: bool, needs_setup: bool, provider_name: S
 }
 
 /// Reports an auto mode ON or OFF notice (replaces any previous notice, 3 s).
+/// When the pill is hidden or a fullscreen app is active the notice is
+/// suppressed with every other pill view, and the state is surfaced on the
+/// tray status line instead.
 pub fn post_auto_mode(enabled: bool, text: String) {
     on_ui(move |p| {
+        p.notice_until = Some(Instant::now() + Duration::from_secs(3));
+        if !pill_allowed(p.prefs.pill_hidden, p.fullscreen) {
+            p.tray
+                .set_status_line(format!("Auto mode {}", if enabled { "ON" } else { "OFF" }));
+            return;
+        }
         p.show_view(
             PillView {
                 mode: if enabled { "on" } else { "off" },
@@ -435,7 +470,6 @@ pub fn post_auto_mode(enabled: bool, text: String) {
             },
             None,
         );
-        p.notice_until = Some(Instant::now() + Duration::from_secs(3));
     });
 }
 
@@ -488,41 +522,31 @@ pub fn post_visibility(hidden: bool) {
     });
 }
 
-/// Tells the setup card a download is running or finished.
-pub fn post_setup_busy(busy: bool, label: String) {
-    on_ui(move |p| {
-        p.setup.set_busy(busy);
-        p.setup.set_progress_text(label.into());
-        if !busy {
-            // Intentionally ignore: hiding is best-effort.
-            let _ = p.setup.hide();
-        }
-    });
-}
-
 /// Builds the pill windows and registers them for the `post_*` functions.
 pub fn install(
     state: Arc<AppState>,
     rt: &BackgroundRuntime,
+    tray: TraySlot,
     pill: PillWindow,
     stitch: StitchWindow,
-    setup: SetupWindow,
     open_main: impl Fn() + 'static,
-    open_api_settings: impl Fn() + 'static,
 ) {
     let prefs = state.prefs_now();
     let ui = PillUi {
         rt: Arc::new(RuntimeSender::new(rt)),
+        tray,
         state,
         pill,
         stitch,
-        setup,
         prefs,
         cloud: false,
         provider_name: String::new(),
         needs_setup: false,
         view: PillView::idle(),
         hover: false,
+        pressed: false,
+        dwell_deadline: None,
+        dwell_remaining: None,
         window_size: (36.0, 10.0),
         home: (0, 0),
         home_work: None,
@@ -541,7 +565,7 @@ pub fn install(
         fullscreen_poll: Timer::default(),
         pending_sound: Timer::default(),
     };
-    wire(&ui, open_main, open_api_settings);
+    wire(&ui, open_main);
     PILL.with(|cell| *cell.borrow_mut() = Some(ui));
     with_pill(|p| {
         p.pill.set_reduced_motion(p.reduced_motion);
@@ -552,11 +576,18 @@ pub fn install(
     });
 }
 
-fn wire(ui: &PillUi, open_main: impl Fn() + 'static, open_api_settings: impl Fn() + 'static) {
+fn wire(ui: &PillUi, open_main: impl Fn() + 'static) {
     ui.pill.on_hover_changed(|hover| {
         with_pill(|p| {
             p.hover = hover;
+            p.sync_dwell_interaction();
             p.show_rest_if_idle();
+        });
+    });
+    ui.pill.on_pressed_changed(|pressed| {
+        with_pill(|p| {
+            p.pressed = pressed;
+            p.sync_dwell_interaction();
         });
     });
     ui.pill.on_drag_moved(|dx, dy| {
@@ -576,23 +607,6 @@ fn wire(ui: &PillUi, open_main: impl Fn() + 'static, open_api_settings: impl Fn(
         if !setup {
             open_main();
         }
-    });
-    let rt = Arc::clone(&ui.rt);
-    ui.setup.on_download(move || {
-        rt.send(AppCommand::DownloadRecommended);
-    });
-    ui.setup.on_connect_api(move || {
-        with_pill(|p| {
-            // Intentionally ignore: hiding is best-effort.
-            let _ = p.setup.hide();
-        });
-        open_api_settings();
-    });
-    ui.setup.on_dismiss(|| {
-        with_pill(|p| {
-            // Intentionally ignore: hiding is best-effort.
-            let _ = p.setup.hide();
-        });
     });
 }
 
@@ -626,9 +640,6 @@ impl PillUi {
         let g = self.stitch.global::<AccentGlobal>();
         g.set_a(color(a));
         g.set_b(color(b));
-        let g = self.setup.global::<AccentGlobal>();
-        g.set_a(color(a));
-        g.set_b(color(b));
     }
 
     fn set_typing(&mut self, typing: bool) {
@@ -638,7 +649,7 @@ impl PillUi {
             }
             if matches!(self.view.mode, "idle" | "countdown" | "suggest") {
                 self.last_countdown = -1.0;
-                self.revert.stop();
+                self.clear_dwell();
                 self.view = PillView {
                     mode: "typing",
                     label: String::new(),
@@ -651,7 +662,7 @@ impl PillUi {
                 self.pill.set_action_label("".into());
                 self.pill.set_dimmed(false);
                 self.refresh_visibility();
-                let size = size_for("typing", "", "", false, self.cloud);
+                let size = size_for("typing", "", "", "", false, self.cloud);
                 self.resize_to(size, false);
             }
         } else if self.view.mode == "typing" {
@@ -670,7 +681,7 @@ impl PillUi {
         self.last_countdown = progress;
         self.pill.set_progress(progress);
         if self.view.mode != "countdown" {
-            self.revert.stop();
+            self.clear_dwell();
             self.view = PillView {
                 mode: "countdown",
                 label: String::new(),
@@ -683,13 +694,13 @@ impl PillUi {
             self.pill.set_action_label("".into());
             self.pill.set_dimmed(false);
             self.refresh_visibility();
-            let size = size_for("countdown", "", "", false, self.cloud);
+            let size = size_for("countdown", "", "", "", false, self.cloud);
             self.resize_to(size, false);
         }
     }
 
     fn visible_allowed(&self) -> bool {
-        pill_allowed(self.prefs.pill_hidden, self.fullscreen, self.view.mode)
+        pill_allowed(self.prefs.pill_hidden, self.fullscreen)
     }
 
     fn refresh_visibility(&mut self) {
@@ -871,12 +882,47 @@ impl PillUi {
         }
     }
 
+    fn clear_dwell(&mut self) {
+        self.revert.stop();
+        self.dwell_deadline = None;
+        self.dwell_remaining = None;
+    }
+
+    fn start_revert(&mut self, dwell: Duration) {
+        // Hovered/pressed pill: keep the chip alive until the pointer
+        // leaves, then count down what is left.
+        if self.hover || self.pressed {
+            self.dwell_deadline = None;
+            self.dwell_remaining = Some(dwell);
+        } else {
+            self.dwell_remaining = None;
+            self.dwell_deadline = Some(Instant::now() + dwell);
+            self.revert.start(TimerMode::SingleShot, dwell, || {
+                with_pill(|p| p.show_rest());
+            });
+        }
+    }
+
+    fn sync_dwell_interaction(&mut self) {
+        if self.hover || self.pressed {
+            if let Some(deadline) = self.dwell_deadline.take() {
+                self.dwell_remaining = Some(deadline.saturating_duration_since(Instant::now()));
+                self.revert.stop();
+            }
+        } else if let Some(remaining) = self.dwell_remaining.take() {
+            self.dwell_deadline = Some(Instant::now() + remaining);
+            self.revert.start(TimerMode::SingleShot, remaining, || {
+                with_pill(|p| p.show_rest());
+            });
+        }
+    }
+
     fn show_rest(&mut self) {
         if self.view.mode == "suggest" {
             self.rt.send(AppCommand::SuggestionVisible(false));
         }
         self.avoid_position = None;
-        self.revert.stop();
+        self.clear_dwell();
         self.working_since = None;
         self.view = PillView::idle();
         self.refresh_visibility();
@@ -891,7 +937,7 @@ impl PillUi {
         self.pill.set_action_label("".into());
         self.pill.set_secondary_action_label("".into());
         self.pill.set_hover_label(label.clone().into());
-        let size = size_for("idle", &label, "", self.hover, self.cloud);
+        let size = size_for("idle", &label, "", "", self.hover, self.cloud);
         self.resize_to(size, false);
     }
 
@@ -900,13 +946,13 @@ impl PillUi {
             self.show_rest();
             return;
         }
-        if !pill_allowed(self.prefs.pill_hidden, self.fullscreen, view.mode) {
+        if !pill_allowed(self.prefs.pill_hidden, self.fullscreen) {
             self.show_rest();
             return;
         }
         self.view = view.clone();
         self.refresh_visibility();
-        self.revert.stop();
+        self.clear_dwell();
         self.working_since = (view.mode == "working").then(Instant::now);
         self.pill.set_mode(view.mode.into());
         self.pill.set_label(view.label.clone().into());
@@ -914,13 +960,18 @@ impl PillUi {
         self.pill
             .set_secondary_action_label(view.secondary_action.into());
         self.pill.set_dimmed(false);
-        let size = size_for(view.mode, &view.label, view.action, false, self.cloud);
+        let size = size_for(
+            view.mode,
+            &view.label,
+            view.action,
+            view.secondary_action,
+            false,
+            self.cloud,
+        );
         self.step_away_from(anchor, size);
         self.resize_to(size, false);
         if let Some(dwell) = view.dwell {
-            self.revert.start(TimerMode::SingleShot, dwell, || {
-                with_pill(|p| p.show_rest());
-            });
+            self.start_revert(dwell);
         }
     }
 
@@ -1010,7 +1061,7 @@ impl PillUi {
         }
     }
 
-    /// Returns `true` when the click was handled by opening the setup card.
+    /// Returns `true` when the click was handled by opening the setup wizard.
     fn body_clicked(&mut self) -> bool {
         if self.view.mode == "autooff" {
             self.rt.send(AppCommand::EnableAutoMode);
@@ -1029,11 +1080,6 @@ impl PillUi {
 
     fn open_setup(&mut self) {
         self.rt.send(AppCommand::OpenMainSetup);
-    }
-
-    /// Fills in the recommendation text on the setup card.
-    pub fn set_recommendation(&self, label: String) {
-        self.setup.set_recommended_label(label.into());
     }
 
     // ---- stitch and sound ---------------------------------------------------------------
@@ -1098,14 +1144,10 @@ impl PillUi {
     }
 }
 
-fn pill_allowed(hidden: bool, fullscreen: bool, mode: &str) -> bool {
-    if matches!(mode, "on" | "off") {
-        return true;
-    }
-    if fullscreen {
-        return false;
-    }
-    !hidden || mode != "idle"
+/// The pill is shown only when not hidden and no fullscreen app is active.
+/// This gate applies to every view, including ON/OFF notices.
+fn pill_allowed(hidden: bool, fullscreen: bool) -> bool {
+    !hidden && !fullscreen
 }
 
 fn may_replace_notice(status: &AutoStatus) -> bool {
@@ -1118,11 +1160,6 @@ fn may_replace_notice(status: &AutoStatus) -> bool {
             | AutoStatus::SkippedNotEnglish
             | AutoStatus::CantEdit(_)
     )
-}
-
-/// Shows the setup card's recommendation (called from the UI thread via `on_ui`-style posts).
-pub fn post_recommendation(label: String) {
-    on_ui(move |p| p.set_recommendation(label));
 }
 
 /// Accent label used in the settings drop-down order.
@@ -1157,12 +1194,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fixed_shows_undo_for_three_seconds() {
+    fn fixed_shows_undo_for_five_seconds() {
         let v = view_for(&AutoStatus::Fixed { words: 3 });
         assert_eq!(v.mode, "done");
         assert_eq!(v.label, "Fixed 3 words");
         assert_eq!(v.action, "Undo");
-        assert_eq!(v.dwell, Some(Duration::from_millis(3000)));
+        assert_eq!(v.dwell, Some(Duration::from_millis(5000)));
+    }
+
+    #[test]
+    fn done_width_measures_the_secondary_chip() {
+        let short = size_for("done", "Fixed 1 word", "Undo", "Original", false, false);
+        let long = size_for(
+            "done",
+            "Fixed 1 word",
+            "Undo",
+            "Show original text",
+            false,
+            false,
+        );
+        assert!(long.0 > short.0);
+        assert_eq!(
+            size_for("autooff", "Auto off", "", "", false, false).1,
+            20.0
+        );
     }
 
     #[test]
@@ -1176,8 +1231,13 @@ mod tests {
 
     #[test]
     fn rest_is_a_thin_thread_and_expands_on_hover() {
-        assert_eq!(size_for("idle", "Local", "", false, false), (36.0, 10.0));
-        let (w, h) = size_for("idle", "Local", "", true, false);
+        assert_eq!(
+            size_for("idle", "Local", "", "", false, false),
+            (36.0, 10.0)
+        );
+        // A cloud engine gets room for its persistent amber ring at rest.
+        assert_eq!(size_for("idle", "Local", "", "", false, true), (44.0, 10.0));
+        let (w, h) = size_for("idle", "Local", "", "", true, false);
         assert!(w > 60.0 && w < 140.0);
         assert_eq!(h, 28.0);
     }
@@ -1185,7 +1245,7 @@ mod tests {
     #[test]
     fn card_width_stays_within_the_limit() {
         let long = "x".repeat(200);
-        let (w, _) = size_for("info", &long, "", false, true);
+        let (w, _) = size_for("info", &long, "", "", false, true);
         assert!(w <= 360.0);
     }
 
@@ -1264,28 +1324,23 @@ mod tests {
     fn on_off_notices_are_larger_than_info() {
         let on_text = "Auto mode ON · fixes when you pause typing";
         let off_text = "Auto mode OFF · nothing will be auto-fixed";
-        let (info_w, info_h) = size_for("info", on_text, "", false, false);
-        let (on_w, on_h) = size_for("on", on_text, "", false, false);
-        let (off_w, off_h) = size_for("off", off_text, "", false, false);
+        let (info_w, info_h) = size_for("info", on_text, "", "", false, false);
+        let (on_w, on_h) = size_for("on", on_text, "", "", false, false);
+        let (off_w, off_h) = size_for("off", off_text, "", "", false, false);
         assert!(on_w > info_w && on_h > info_h);
         assert!(off_w > info_w && off_h > info_h);
         assert_eq!(
-            size_for("paused", "Paused here", "", false, false),
+            size_for("paused", "Paused here", "", "", false, false),
             (80.0, 20.0)
         );
     }
 
     #[test]
-    fn pill_allowed_always_shows_on_off_notices() {
-        for hidden in [false, true] {
-            for fullscreen in [false, true] {
-                assert!(pill_allowed(hidden, fullscreen, "on"));
-                assert!(pill_allowed(hidden, fullscreen, "off"));
-            }
-        }
-        assert!(!pill_allowed(true, false, "idle"));
-        assert!(pill_allowed(true, false, "info"));
-        assert!(!pill_allowed(false, true, "info"));
+    fn pill_allowed_suppresses_everything_when_hidden_or_fullscreen() {
+        assert!(pill_allowed(false, false));
+        assert!(!pill_allowed(true, false));
+        assert!(!pill_allowed(false, true));
+        assert!(!pill_allowed(true, true));
     }
 
     #[test]

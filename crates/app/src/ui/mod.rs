@@ -32,8 +32,8 @@ use crate::hotkey::{
 };
 use crate::ui::toast::{ToastKind, show_toast};
 use crate::{
-    AppTray, HotkeyRowItem, MainWindow, PillWindow, PopupWindow, SetupWindow, SoundFx,
-    StitchWindow, UnderlineWindow,
+    AppTray, HotkeyRowItem, MainWindow, PillWindow, PopupWindow, SoundFx, StitchWindow,
+    UnderlineWindow,
 };
 
 /// Shared handle allowing background tasks to update the system tray status line.
@@ -78,6 +78,41 @@ impl TraySlot {
         let _ = slint::invoke_from_event_loop(move || {
             if let Some(tray) = weak.upgrade() {
                 tray.set_status_line(line.into());
+            }
+        });
+    }
+
+    /// Sets the tray status line unconditionally (e.g. an ON/OFF notice the
+    /// pill suppressed because it is hidden or a fullscreen app is active).
+    pub fn set_status_line(&self, text: String) {
+        let guard = match self.inner.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let Some(tray) = guard.as_ref() else {
+            return;
+        };
+        let weak = tray.weak.clone();
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(tray) = weak.upgrade() {
+                tray.set_status_line(text.into());
+            }
+        });
+    }
+
+    /// Updates the tray's engine item (Local vs API/cloud).
+    pub fn update_engine(&self, cloud: bool) {
+        let guard = match self.inner.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let Some(tray) = guard.as_ref() else {
+            return;
+        };
+        let weak = tray.weak.clone();
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(tray) = weak.upgrade() {
+                tray.set_cloud(cloud);
             }
         });
     }
@@ -284,7 +319,10 @@ pub fn dispatch_command(
                 });
             }
             AppCommand::PauseCurrentApp => auto::handle_pause_current_app(state, main_weak).await,
-            AppCommand::ToggleEngine => auto::handle_toggle_engine(state, main_weak).await,
+            AppCommand::ToggleEngine => {
+                auto::handle_toggle_engine(Arc::clone(&state), main_weak).await;
+                tray_slot.update_engine(state.readiness().is_cloud());
+            }
             AppCommand::ToggleAuto => {
                 auto::handle_toggle_auto(Arc::clone(&state), main_weak).await;
                 tray_slot.update_auto_enabled(state.prefs_now().auto_enabled);
@@ -424,7 +462,6 @@ pub fn dispatch_command(
                 auto::handle_enable_auto_mode(Arc::clone(&state), main_weak).await;
                 tray_slot.update_auto_enabled(state.prefs_now().auto_enabled);
             }
-            AppCommand::PrepareSetupCard => auto::handle_prepare_setup(state).await,
             AppCommand::DownloadRecommended => {
                 auto::handle_download_recommended(state, main_weak).await;
             }
@@ -491,8 +528,6 @@ pub struct GuiWindows {
     pub stitch: StitchWindow,
     /// The spelling/grammar underline overlay.
     pub underline: UnderlineWindow,
-    /// The first-run setup card.
-    pub setup: SetupWindow,
 }
 
 pub fn run_gui(
@@ -510,29 +545,20 @@ pub fn run_gui(
         pill: pill_win,
         stitch: stitch_win,
         underline: underline_win,
-        setup: setup_win,
     } = windows;
     underline::install(underline_win);
     window.set_app_version(env!("CARGO_PKG_VERSION").into());
     wire_callbacks(&window, &popup, rt, &state);
     {
         let weak_main = window.as_weak();
-        let weak_api = window.as_weak();
         pill::install(
             Arc::clone(&state),
             rt,
+            tray_slot.clone(),
             pill_win,
             stitch_win,
-            setup_win,
             move || {
                 if let Some(win) = weak_main.upgrade() {
-                    // Intentionally ignore: showing a window cannot recover if the platform fails.
-                    let _ = win.show();
-                }
-            },
-            move || {
-                if let Some(win) = weak_api.upgrade() {
-                    win.set_active_tab("settings".into());
                     // Intentionally ignore: showing a window cannot recover if the platform fails.
                     let _ = win.show();
                 }
@@ -659,8 +685,11 @@ pub fn run_gui(
                 }
             });
             tray.set_auto_enabled(state.prefs_now().auto_enabled);
+            tray.set_cloud(state.readiness().is_cloud());
             let rt_auto = Rc::clone(rt);
             tray.on_toggle_auto(move || rt_auto.send(AppCommand::ToggleAuto));
+            let rt_engine = Rc::clone(rt);
+            tray.on_toggle_engine(move || rt_engine.send(AppCommand::ToggleEngine));
             let rt_pill = Rc::clone(rt);
             tray.on_toggle_pill(move || rt_pill.send(AppCommand::TogglePill));
             tray.on_quit_app(|| {

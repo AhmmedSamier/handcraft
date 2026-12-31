@@ -20,15 +20,30 @@ component PopupActionButton inherits Rectangle {
     vertical-stretch: 0;
     border-radius: Palette.r-sm;
     border-width: 1px;
-    border-color: !button-enabled ? Palette.stone-700
-        : kind == "primary" ? Palette.signal
-        : Palette.stone-700;
     background: !button-enabled ? Palette.stone-800
         : kind == "primary" ? (touch.has-hover ? #BDE4F5 : Palette.signal)
         : kind == "quiet" ? (touch.has-hover ? Palette.stone-800 : transparent)
         : (touch.has-hover ? Palette.stone-700 : Palette.stone-800);
 
     animate background { duration: Motion.micro; }
+    accessible-role: AccessibleRole.button;
+    accessible-label: root.accessible-name;
+    accessible-enabled: button-enabled;
+    border-color: !button-enabled ? Palette.stone-700
+        : scope.has-focus ? Palette.signal
+        : kind == "primary" ? Palette.signal
+        : Palette.stone-700;
+
+    scope := FocusScope {
+        enabled: root.button-enabled;
+        key-pressed(event) => {
+            if event.text == Key.Return || event.text == " " {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
 
     HorizontalLayout {
         padding-left: Space.s8;
@@ -51,10 +66,9 @@ component PopupActionButton inherits Rectangle {
     touch := TouchArea {
         enabled: root.button-enabled;
         mouse-cursor: root.button-enabled ? pointer : default;
-        accessible-role: button;
-        accessible-label: root.accessible-name;
         clicked => {
             if (root.button-enabled) {
+                scope.focus();
                 root.clicked();
             }
         }
@@ -85,6 +99,9 @@ export component PopupWindow inherits Window {
     in property <[PopupSuggestion]> suggestions: [];
 
     in-out property <string> instruction-text: "";
+    // Incremented by Rust each time the popup is shown; the instruction
+    // TextInput focuses itself when the token changes.
+    in property <int> focus-token: 0;
     in property <bool> error-retryable: false;
     in property <bool> error-show-setup: false;
     in property <bool> show-more-button: false;
@@ -304,13 +321,18 @@ export component PopupWindow inherits Window {
                     border-color: Palette.stone-700;
                     border-width: 1px;
                     border-radius: Palette.r-sm;
+                    // Local mirror of root.focus-token: a `changed` handler
+                    // can only watch this element's own properties, and the
+                    // instruction input is only reachable from inside here.
+                    property <int> focus-watch: root.focus-token;
+                    changed focus-watch => { instruction-input.focus(); }
 
                     HorizontalLayout {
                         padding-left: Space.s8;
                         padding-right: Space.s8;
                         spacing: Space.s8;
 
-                        TextInput {
+                        instruction-input := TextInput {
                             text <=> root.instruction-text;
                             color: Palette.ink-1;
                             font-size: Type.body;

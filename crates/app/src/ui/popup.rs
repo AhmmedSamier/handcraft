@@ -1224,6 +1224,9 @@ fn show_popup_at(
             win.set_instruction_text(SharedString::default());
         }
         apply_popup_state(&win, &view);
+        // Focus the instruction field (or let the user Tab to an action) as
+        // soon as the popup opens.
+        win.set_focus_token(win.get_focus_token() + 1);
         win.window()
             .set_position(PhysicalPosition::new(pos.x, pos.y));
         // Intentionally ignore: showing popup is best-effort.
